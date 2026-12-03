@@ -75,6 +75,7 @@ export function ExcelImportModal({
     insertedCount: number;
     categoriesAdded: string[];
     sheetsCount: number;
+    duplicateAdjustedCount: number;
     importedBatchItems: StickerBatchItem[];
   } | null>(null);
 
@@ -293,6 +294,7 @@ export function ExcelImportModal({
         insertedCount: result.insertedCount,
         categoriesAdded: result.categoriesAdded,
         sheetsCount: selectedSheets.length,
+        duplicateAdjustedCount: importPlan.duplicateAdjustments.length,
         importedBatchItems,
       });
       onImported(
@@ -390,6 +392,11 @@ export function ExcelImportModal({
                     <span className="font-medium text-stone-800 dark:text-zinc-200">
                       {completedSummary.categoriesAdded.join(', ')}
                     </span>
+                  </p>
+                )}
+                {completedSummary.duplicateAdjustedCount > 0 && (
+                  <p className="text-xs text-amber-800 dark:text-amber-300 mt-1.5">
+                    {completedSummary.duplicateAdjustedCount} producto(s) con código repetido recibieron sufijo incremental automático (-2, -3, etc.).
                   </p>
                 )}
               </div>
@@ -695,6 +702,66 @@ export function ExcelImportModal({
                 </div>
               )}
 
+              {/* Duplicate Excel / Catalog Codes Warning */}
+              {importPlan && importPlan.duplicateAdjustments.length > 0 && (
+                <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/35 p-4 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="text-xs text-amber-900 dark:text-amber-200">
+                      <p className="font-semibold">
+                        Se detectaron {importPlan.duplicateAdjustments.length} código(s) repetido(s) en el Excel o ya existentes en catálogo
+                      </p>
+                      <p className="mt-0.5 text-amber-800/90 dark:text-amber-300/90">
+                        El primer producto conserva el código exacto del Excel y a los siguientes se les asignó un sufijo incremental (-2, -3, etc.) para evitar errores de SKU duplicado al guardar:
+                      </p>
+                    </div>
+                  </div>
+                  <div className="rounded-md border border-amber-200/80 dark:border-amber-900/50 bg-white/90 dark:bg-zinc-950/80 overflow-x-auto max-h-44">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead className="sticky top-0 bg-amber-50 dark:bg-zinc-900 border-b border-amber-200/80 dark:border-amber-900/50 text-amber-900 dark:text-amber-200">
+                        <tr>
+                          <th className="py-1.5 px-2.5 whitespace-nowrap">Pestaña</th>
+                          <th className="py-1.5 px-2.5 whitespace-nowrap">Fila</th>
+                          <th className="py-1.5 px-2.5 whitespace-nowrap">Código en Excel</th>
+                          <th className="py-1.5 px-2.5 whitespace-nowrap">Nuevo código asignado</th>
+                          <th className="py-1.5 px-2.5">Producto</th>
+                          <th className="py-1.5 px-2.5 whitespace-nowrap">Motivo</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-amber-100 dark:divide-zinc-800">
+                        {importPlan.duplicateAdjustments.map((adj) => (
+                          <tr
+                            key={`${adj.sheetName}-${adj.excelRowNumber}-${adj.assignedSku}`}
+                            className="text-stone-700 dark:text-zinc-300"
+                          >
+                            <td className="py-1.5 px-2.5 font-medium whitespace-nowrap">
+                              {adj.sheetName}
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono-tabular whitespace-nowrap">
+                              {adj.excelRowNumber}
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono-tabular text-stone-600 dark:text-zinc-400 whitespace-nowrap">
+                              {adj.originalCode}
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono-tabular font-semibold text-amber-800 dark:text-amber-300 whitespace-nowrap">
+                              {adj.assignedSku}
+                            </td>
+                            <td className="py-1.5 px-2.5 max-w-xs truncate">
+                              {adj.productName}
+                            </td>
+                            <td className="py-1.5 px-2.5 whitespace-nowrap text-stone-500 dark:text-zinc-400">
+                              {adj.reason === 'catalog_duplicate'
+                                ? 'Ya existía en catálogo'
+                                : 'Repetido en Excel'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
               {/* Summary Breakdown by Sheet */}
               {importPlan && importPlan.summariesBySheet.length > 0 && (
                 <div className="space-y-2.5">
@@ -836,7 +903,12 @@ export function ExcelImportModal({
                             className="hover:bg-stone-50/70 dark:hover:bg-zinc-800/30"
                           >
                             <td className="py-2 px-3 font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100 whitespace-nowrap">
-                              {item.barcodeSKU}
+                              <div>{item.barcodeSKU}</div>
+                              {item.wasDuplicateAdjusted && (
+                                <div className="text-[10px] font-sans font-medium text-amber-700 dark:text-amber-400">
+                                  Duplicado ajustado (orig: {item.row.codigoActual})
+                                </div>
+                              )}
                             </td>
                             <td className="py-2 px-3 font-mono-tabular text-stone-600 dark:text-zinc-400 whitespace-nowrap">
                               {item.row.codigoModelo || '—'}

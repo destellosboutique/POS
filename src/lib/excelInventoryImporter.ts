@@ -63,9 +63,19 @@ export type ImportClassification =
   | 'apartado_vendido'
   | 'omitido';
 
+export interface DuplicateSkuAdjustment {
+  sheetName: string;
+  excelRowNumber: number;
+  productName: string;
+  originalCode: string;
+  assignedSku: string;
+  reason: 'excel_duplicate' | 'catalog_duplicate';
+}
+
 export interface ResolvedImportItem {
   row: ParsedExcelRow;
   barcodeSKU: string;
+  wasDuplicateAdjusted: boolean;
   category: string;
   stock: StockMap;
   totalUnits: number;
@@ -603,14 +613,29 @@ export function matchBranchByStatusToken(
 function buildUniqueCode128Sku(
   row: ParsedExcelRow,
   usedSkus: Set<string>
-): string {
+): { barcodeSKU: string; wasDuplicate: boolean } {
   const exactCode = row.codigoActual.replace(/[\r\n\t]+/g, '').trim().slice(0, FIELD_LIMITS.SKU_MAX);
   if (exactCode) {
-    usedSkus.add(exactCode);
-    usedSkus.add(exactCode.toLowerCase());
-    const sanitized = sanitizeSkuValue(exactCode);
-    if (sanitized) usedSkus.add(sanitized);
-    return exactCode;
+    const exactLower = exactCode.toLowerCase();
+    if (!usedSkus.has(exactCode) && !usedSkus.has(exactLower)) {
+      usedSkus.add(exactCode);
+      usedSkus.add(exactLower);
+      return { barcodeSKU: exactCode, wasDuplicate: false };
+    }
+
+    let seq = 2;
+    while (true) {
+      const suffix = `-${seq}`;
+      const trimmedBase = exactCode.slice(0, FIELD_LIMITS.SKU_MAX - suffix.length);
+      const candidate = `${trimmedBase}${suffix}`;
+      const candidateLower = candidate.toLowerCase();
+      if (!usedSkus.has(candidate) && !usedSkus.has(candidateLower)) {
+        usedSkus.add(candidate);
+        usedSkus.add(candidateLower);
+        return { barcodeSKU: candidate, wasDuplicate: true };
+      }
+      seq += 1;
+    }
   }
 
   const modelPart = sanitizeSkuValue(row.codigoModelo || row.sheetName || 'PRD').slice(0, 28);
@@ -623,7 +648,7 @@ function buildUniqueCode128Sku(
   if (!usedSkus.has(baseCandidate) && !usedSkus.has(baseCandidate.toLowerCase())) {
     usedSkus.add(baseCandidate);
     usedSkus.add(baseCandidate.toLowerCase());
-    return baseCandidate;
+    return { barcodeSKU: baseCandidate, wasDuplicate: false };
   }
 
   let seq = 2;
@@ -634,7 +659,7 @@ function buildUniqueCode128Sku(
     if (!usedSkus.has(candidate) && !usedSkus.has(candidate.toLowerCase())) {
       usedSkus.add(candidate);
       usedSkus.add(candidate.toLowerCase());
-      return candidate;
+      return { barcodeSKU: candidate, wasDuplicate: false };
     }
     seq += 1;
   }
@@ -653,6 +678,7 @@ export interface ResolveImportOptions {
 export interface ResolvedImportPlan {
   items: ResolvedImportItem[];
   summariesBySheet: SheetImportSummary[];
+  duplicateAdjustments: DuplicateSkuAdjustment[];
   totals: {
     totalDetected: number;
     toInsertCount: number;
@@ -678,15 +704,15 @@ export function resolveImportPlan(options: ResolveImportOptions): ResolvedImport
 
   const selectedSet = new Set(selectedSheetNames);
   const usedSkus = new Set<string>();
+  const catalogSkus = new Set<string>();
   for (const p of existingProducts) {
-    for (const raw of [p.sku, p.barcodeSKU, p.codigoActual]) {
+    for (const raw of [p.sku, p.barcodeSKU]) {
       if (!raw) continue;
       const trimmed = raw.trim();
       if (!trimmed) continue;
       usedSkus.add(trimmed);
       usedSkus.add(trimmed.toLowerCase());
-      const sanitized = sanitizeSkuValue(trimmed);
-      if (sanitized) usedSkus.add(sanitized);
+      catalogSkus.add(trimmed.toLowerCase());
     }
   }
 
@@ -705,6 +731,7 @@ export function resolveImportPlan(options: ResolveImportOptions): ResolvedImport
 
   const items: ResolvedImportItem[] = [];
   const summariesBySheet: SheetImportSummary[] = [];
+  const duplicateAdjustments: DuplicateSkuAdjustment[] = [];
 
   const totals = {
     totalDetected: 0,
@@ -743,7 +770,20 @@ export function resolveImportPlan(options: ResolveImportOptions): ResolvedImport
         continue;
       }
 
-      const barcodeSKU = buildUniqueCode128Sku(row, usedSkus);
+      const { barcodeSKU, wasDuplicate } = buildUniqueCode128Sku(row, usedSkus);
+      if (wasDuplicate) {
+        const originalTrimmed = row.codigoActual.replace(/[\r\n\t]+/g, '').trim();
+        duplicateAdjustments.push({
+          sheetName: sheet.sheetName,
+          excelRowNumber: row.excelRowNumber,
+          productName: row.name,
+          originalCode: originalTrimmed,
+          assignedSku: barcodeSKU,
+          reason: catalogSkus.has(originalTrimmed.toLowerCase())
+            ? 'catalog_duplicate'
+            : 'excel_duplicate',
+        });
+      }
       const stock = createEmptyStock();
       let totalUnits = 0;
       let assignedBranchId: BranchId | null = null;
@@ -832,6 +872,7 @@ export function resolveImportPlan(options: ResolveImportOptions): ResolvedImport
       items.push({
         row,
         barcodeSKU,
+        wasDuplicateAdjusted: wasDuplicate,
         category,
         stock,
         totalUnits,
@@ -845,5 +886,5 @@ export function resolveImportPlan(options: ResolveImportOptions): ResolvedImport
     summariesBySheet.push(summary);
   }
 
-  return { items, summariesBySheet, totals };
+  return { items, summariesBySheet, duplicateAdjustments, totals };
 }
