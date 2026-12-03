@@ -124,6 +124,9 @@ export function PosView({
   const [returnFolioSearch, setReturnFolioSearch] = useState('');
   const [selectedReturnSaleId, setSelectedReturnSaleId] = useState('');
   const [returnQuantities, setReturnQuantities] = useState<Record<string, number>>({});
+  const [returnRefundMode, setReturnRefundMode] = useState<'full' | 'percent' | 'fixed'>('full');
+  const [returnRefundPercentInput, setReturnRefundPercentInput] = useState('100');
+  const [returnRefundFixedInput, setReturnRefundFixedInput] = useState('');
   const [returnRefundMethod, setReturnRefundMethod] = useState<RefundMethod>('Efectivo');
   const [returnReason, setReturnReason] = useState('');
   const [submittingReturn, setSubmittingReturn] = useState(false);
@@ -338,7 +341,9 @@ export function PosView({
       return {
         priorReturns: [] as SaleReturn[],
         alreadyRefundedTotal: 0,
+        priorRetainedTotal: 0,
         maxRemainingRefund: 0,
+        netRemainingValue: 0,
         discountRatio: 1,
         rows: [] as Array<{
           key: string;
@@ -360,9 +365,25 @@ export function PosView({
     const priorReturns = returnsBySaleId.get(selectedReturnSale.id) || [];
     const returnedByIndex = new Map<number, number>();
     let alreadyRefundedTotal = 0;
+    let priorRetainedTotal = 0;
 
     for (const ret of priorReturns) {
-      alreadyRefundedTotal = round2(alreadyRefundedTotal + (Number(ret.totalRefund) || 0));
+      const retRefund = Number(ret.totalRefund) || 0;
+      alreadyRefundedTotal = round2(alreadyRefundedTotal + retRefund);
+      if (typeof ret.retainedAmount === 'number' && Number.isFinite(ret.retainedAmount)) {
+        priorRetainedTotal = round2(priorRetainedTotal + Math.max(0, ret.retainedAmount));
+      } else if (typeof ret.itemsSubtotal === 'number' && Number.isFinite(ret.itemsSubtotal)) {
+        priorRetainedTotal = round2(
+          priorRetainedTotal + Math.max(0, round2(ret.itemsSubtotal - retRefund))
+        );
+      } else {
+        const rItemsSum = (ret.items || []).reduce((s, it) => s + (Number(it.lineTotal) || 0), 0);
+        const diff = round2(rItemsSum - retRefund);
+        if (diff > 0.01) {
+          priorRetainedTotal = round2(priorRetainedTotal + diff);
+        }
+      }
+
       for (const retItem of ret.items) {
         let matchedIdx = -1;
         if (retItem.saleItemId !== undefined && retItem.saleItemId !== null) {
@@ -417,11 +438,17 @@ export function PosView({
         ? selectedReturnSale.total / selectedReturnSale.subtotal
         : 1;
     const maxRemainingRefund = Math.max(0, round2(selectedReturnSale.total - alreadyRefundedTotal));
+    const netRemainingValue = Math.max(
+      0,
+      round2(selectedReturnSale.total - alreadyRefundedTotal - priorRetainedTotal)
+    );
 
     return {
       priorReturns,
       alreadyRefundedTotal,
+      priorRetainedTotal,
       maxRemainingRefund,
+      netRemainingValue,
       discountRatio,
       rows,
     };
@@ -444,19 +471,94 @@ export function PosView({
       }
     }
 
-    const previewTotalRefund =
+    const rawSumRounded = round2(rawSum);
+    const itemsSubtotal =
       selectedUnits === 0
         ? 0
         : allRemainingSelected
-          ? returnSaleBreakdown.maxRemainingRefund
-          : Math.min(returnSaleBreakdown.maxRemainingRefund, round2(rawSum));
+          ? Math.min(
+              returnSaleBreakdown.maxRemainingRefund,
+              returnSaleBreakdown.netRemainingValue > 0
+                ? returnSaleBreakdown.netRemainingValue
+                : rawSumRounded
+            )
+          : Math.min(returnSaleBreakdown.maxRemainingRefund, rawSumRounded);
+
+    let finalTotalRefund = itemsSubtotal;
+    let isValidRefund = itemsSubtotal > 0;
+    let refundValidationError = '';
+
+    if (itemsSubtotal <= 0) {
+      finalTotalRefund = 0;
+      isValidRefund = false;
+    } else if (returnRefundMode === 'percent') {
+      const trimmedPct = returnRefundPercentInput.trim();
+      const parsedPct = Number(trimmedPct);
+      if (trimmedPct === '' || !Number.isFinite(parsedPct) || parsedPct < 1 || parsedPct > 100) {
+        finalTotalRefund = 0;
+        isValidRefund = false;
+        refundValidationError = 'Ingresa un porcentaje válido entre 1% y 100%.';
+      } else {
+        const computed = Math.min(itemsSubtotal, round2((itemsSubtotal * parsedPct) / 100));
+        if (computed <= 0) {
+          finalTotalRefund = 0;
+          isValidRefund = false;
+          refundValidationError = 'El monto calculado a reembolsar debe ser mayor a $0.00.';
+        } else {
+          finalTotalRefund = computed;
+          isValidRefund = true;
+        }
+      }
+    } else if (returnRefundMode === 'fixed') {
+      const trimmedFixed = returnRefundFixedInput.trim();
+      const parsedFixed = Number(trimmedFixed);
+      if (trimmedFixed === '' || !Number.isFinite(parsedFixed)) {
+        finalTotalRefund = 0;
+        isValidRefund = false;
+        refundValidationError = 'Ingresa un monto fijo válido mayor a $0.00.';
+      } else {
+        const roundedFixed = round2(parsedFixed);
+        if (roundedFixed <= 0) {
+          finalTotalRefund = 0;
+          isValidRefund = false;
+          refundValidationError = 'El monto a reembolsar debe ser mayor a $0.00.';
+        } else if (roundedFixed > itemsSubtotal + 0.009) {
+          finalTotalRefund = roundedFixed;
+          isValidRefund = false;
+          refundValidationError = `El monto no puede superar ${formatCurrency(itemsSubtotal)}.`;
+        } else {
+          finalTotalRefund = Math.min(itemsSubtotal, roundedFixed);
+          isValidRefund = finalTotalRefund > 0;
+        }
+      }
+    }
+
+    const retainedAmount =
+      itemsSubtotal > 0 && isValidRefund
+        ? round2(Math.max(0, itemsSubtotal - finalTotalRefund))
+        : 0;
+    const retainedPercent =
+      itemsSubtotal > 0 && retainedAmount > 0
+        ? round2((retainedAmount / itemsSubtotal) * 100)
+        : 0;
 
     return {
       selectedUnits,
       allRemainingSelected,
-      previewTotalRefund,
+      itemsSubtotal,
+      finalTotalRefund,
+      retainedAmount,
+      retainedPercent,
+      isValidRefund,
+      refundValidationError,
     };
-  }, [returnSaleBreakdown, returnQuantities]);
+  }, [
+    returnSaleBreakdown,
+    returnQuantities,
+    returnRefundMode,
+    returnRefundPercentInput,
+    returnRefundFixedInput,
+  ]);
 
   if (!profile) return null;
 
@@ -774,6 +876,9 @@ export function PosView({
   const selectSaleForReturn = (sale: Sale) => {
     setSelectedReturnSaleId(sale.id);
     setReturnQuantities({});
+    setReturnRefundMode('full');
+    setReturnRefundPercentInput('100');
+    setReturnRefundFixedInput('');
     setReturnReason('');
     setReturnFeedback(null);
     setReturnRefundMethod(sale.paymentMethod === 'Mixto' ? 'Efectivo' : sale.paymentMethod);
@@ -821,6 +926,16 @@ export function PosView({
       return;
     }
 
+    if (!returnRefundSummary.isValidRefund || returnRefundSummary.finalTotalRefund <= 0) {
+      setReturnFeedback({
+        type: 'error',
+        text:
+          returnRefundSummary.refundValidationError ||
+          'Verifica el monto a reembolsar antes de confirmar la devolución.',
+      });
+      return;
+    }
+
     const cleanReason = truncateStr(returnReason, FIELD_LIMITS.RETURN_REASON_MAX);
     if (!cleanReason) {
       setReturnFeedback({
@@ -854,7 +969,7 @@ export function PosView({
           }),
           refundMethod: returnRefundMethod,
           reason: cleanReason,
-          totalRefund: returnRefundSummary.previewTotalRefund,
+          totalRefund: returnRefundSummary.finalTotalRefund,
         },
         {
           id: profile.id,
@@ -865,6 +980,9 @@ export function PosView({
       );
 
       setReturnQuantities({});
+      setReturnRefundMode('full');
+      setReturnRefundPercentInput('100');
+      setReturnRefundFixedInput('');
       setReturnReason('');
       setCompletedReturn(createdReturn);
       setReturnFeedback({
@@ -1239,7 +1357,12 @@ export function PosView({
                                 <span className="text-stone-300 dark:text-zinc-700">|</span>
                                 <button
                                   type="button"
-                                  onClick={() => setReturnQuantities({})}
+                                  onClick={() => {
+                                    setReturnQuantities({});
+                                    setReturnRefundMode('full');
+                                    setReturnRefundPercentInput('100');
+                                    setReturnRefundFixedInput('');
+                                  }}
                                   className="text-xs text-stone-500 hover:text-stone-900 dark:text-zinc-400 dark:hover:text-zinc-200 cursor-pointer whitespace-nowrap"
                                 >
                                   Limpiar
@@ -1341,7 +1464,172 @@ export function PosView({
                             </div>
                           </div>
 
-                          {/* Refund Method & Reason */}
+                          {/* Refund Subtotal & Mode Selector (Full / Percentage / Fixed) */}
+                          <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-4 space-y-3.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-stone-200 dark:border-zinc-800">
+                              <div>
+                                <span className="text-xs font-medium text-stone-700 dark:text-zinc-300">
+                                  Subtotal de prendas seleccionadas ({returnRefundSummary.selectedUnits} unidad(es))
+                                </span>
+                                {selectedReturnSale.discountAmount > 0 && (
+                                  <p className="text-[11px] text-stone-500 dark:text-zinc-400">
+                                    Ajustado proporcionalmente al descuento aplicado en el ticket.
+                                  </p>
+                                )}
+                              </div>
+                              <span className="font-mono-tabular text-base font-bold text-stone-900 dark:text-zinc-100">
+                                {formatCurrency(returnRefundSummary.itemsSubtotal)}
+                              </span>
+                            </div>
+
+                            <div className="space-y-2">
+                              <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300">
+                                Modo de reembolso (penalización o retención parcial)
+                              </label>
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setReturnRefundMode('full')}
+                                  className={`py-2 px-3 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                                    returnRefundMode === 'full'
+                                      ? 'border-stone-900 bg-stone-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                                      : 'border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800'
+                                  }`}
+                                >
+                                  100% Íntegro
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReturnRefundMode('percent');
+                                    if (!returnRefundPercentInput.trim()) {
+                                      setReturnRefundPercentInput('100');
+                                    }
+                                  }}
+                                  className={`py-2 px-3 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                                    returnRefundMode === 'percent'
+                                      ? 'border-stone-900 bg-stone-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                                      : 'border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800'
+                                  }`}
+                                >
+                                  Porcentaje (%)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReturnRefundMode('fixed');
+                                    if (!returnRefundFixedInput.trim() && returnRefundSummary.itemsSubtotal > 0) {
+                                      setReturnRefundFixedInput(returnRefundSummary.itemsSubtotal.toFixed(2));
+                                    }
+                                  }}
+                                  className={`py-2 px-3 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                                    returnRefundMode === 'fixed'
+                                      ? 'border-stone-900 bg-stone-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                                      : 'border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800'
+                                  }`}
+                                >
+                                  Monto Fijo ($)
+                                </button>
+                              </div>
+                            </div>
+
+                            {returnRefundMode === 'percent' && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center pt-1">
+                                <div>
+                                  <label
+                                    htmlFor="return-refund-percent"
+                                    className="block text-[11px] font-medium text-stone-600 dark:text-zinc-400 mb-1"
+                                  >
+                                    Porcentaje a reembolsar (1% a 100%)
+                                  </label>
+                                  <div className="relative">
+                                    <input
+                                      id="return-refund-percent"
+                                      type="number"
+                                      min={1}
+                                      max={100}
+                                      step="any"
+                                      value={returnRefundPercentInput}
+                                      onChange={(e) => setReturnRefundPercentInput(e.target.value)}
+                                      placeholder="80"
+                                      className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 pr-8 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                                    />
+                                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-mono-tabular text-stone-500 dark:text-zinc-400">
+                                      %
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="text-xs text-stone-600 dark:text-zinc-400">
+                                  {returnRefundSummary.retainedAmount > 0 ? (
+                                    <span>
+                                      Se retiene{' '}
+                                      <strong className="font-mono-tabular text-red-700 dark:text-red-400">
+                                        {formatCurrency(returnRefundSummary.retainedAmount)}
+                                      </strong>{' '}
+                                      ({returnRefundSummary.retainedPercent}% por penalización).
+                                    </span>
+                                  ) : (
+                                    <span>Sin retención por penalización.</span>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {returnRefundMode === 'fixed' && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center pt-1">
+                                <div>
+                                  <label
+                                    htmlFor="return-refund-fixed"
+                                    className="block text-[11px] font-medium text-stone-600 dark:text-zinc-400 mb-1"
+                                  >
+                                    Monto fijo a reembolsar (MXN, máx. {formatCurrency(returnRefundSummary.itemsSubtotal)})
+                                  </label>
+                                  <div className="relative">
+                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono-tabular text-stone-500 dark:text-zinc-400">
+                                      $
+                                    </span>
+                                    <input
+                                      id="return-refund-fixed"
+                                      type="number"
+                                      min={0.01}
+                                      max={returnRefundSummary.itemsSubtotal || undefined}
+                                      step="0.01"
+                                      value={returnRefundFixedInput}
+                                      onChange={(e) => setReturnRefundFixedInput(e.target.value)}
+                                      placeholder={
+                                        returnRefundSummary.itemsSubtotal > 0
+                                          ? returnRefundSummary.itemsSubtotal.toFixed(2)
+                                          : '0.00'
+                                      }
+                                      className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 pl-7 pr-3 py-2 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                                    />
+                                  </div>
+                                </div>
+                                <div className="text-xs text-stone-600 dark:text-zinc-400">
+                                  {returnRefundSummary.retainedAmount > 0 ? (
+                                    <span>
+                                      Se retiene{' '}
+                                      <strong className="font-mono-tabular text-red-700 dark:text-red-400">
+                                        {formatCurrency(returnRefundSummary.retainedAmount)}
+                                      </strong>{' '}
+                                      ({returnRefundSummary.retainedPercent}% por penalización).
+                                    </span>
+                                  ) : (
+                                    <span>Ingresa entre $0.01 y {formatCurrency(returnRefundSummary.itemsSubtotal)}.</span>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {returnRefundSummary.refundValidationError &&
+                              returnRefundSummary.selectedUnits > 0 && (
+                                <p className="text-xs font-medium text-red-600 dark:text-red-400">
+                                  {returnRefundSummary.refundValidationError}
+                                </p>
+                              )}
+                          </div>
+
+                          {/* Refund Method & Final Total Summary */}
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                             <div className="space-y-1.5">
                               <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300">
@@ -1369,14 +1657,18 @@ export function PosView({
 
                             <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 px-4 py-2.5 flex flex-col justify-center">
                               <span className="text-[11px] text-amber-800 dark:text-amber-300 font-medium">
-                                Total a reembolsar ({returnRefundSummary.selectedUnits} unidad(es))
+                                Total final a reembolsar ({returnRefundSummary.selectedUnits} unidad(es))
                               </span>
                               <span className="font-mono-tabular text-xl font-bold text-stone-900 dark:text-zinc-100">
-                                {formatCurrency(returnRefundSummary.previewTotalRefund)}
+                                {formatCurrency(
+                                  returnRefundSummary.isValidRefund
+                                    ? returnRefundSummary.finalTotalRefund
+                                    : 0
+                                )}
                               </span>
-                              {selectedReturnSale.discountAmount > 0 && (
-                                <span className="text-[10.5px] text-stone-500 dark:text-zinc-400">
-                                  Ajustado proporcionalmente al descuento aplicado en el ticket.
+                              {returnRefundSummary.retainedAmount > 0 && (
+                                <span className="text-[11px] font-mono-tabular text-red-700 dark:text-red-400">
+                                  Retención por penalización: -{formatCurrency(returnRefundSummary.retainedAmount)}
                                 </span>
                               )}
                             </div>
@@ -1407,6 +1699,8 @@ export function PosView({
                               disabled={
                                 submittingReturn ||
                                 returnRefundSummary.selectedUnits === 0 ||
+                                !returnRefundSummary.isValidRefund ||
+                                returnRefundSummary.finalTotalRefund <= 0 ||
                                 !returnReason.trim()
                               }
                               className="px-5 py-2.5 rounded-lg bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-sm font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
@@ -1486,7 +1780,12 @@ export function PosView({
                               {ret.refundMethod}
                             </td>
                             <td className="py-2.5 px-4 text-right font-mono-tabular font-semibold text-red-700 dark:text-red-400 whitespace-nowrap">
-                              -{formatCurrency(ret.totalRefund)}
+                              <div>-{formatCurrency(ret.totalRefund)}</div>
+                              {(ret.retainedAmount ?? 0) > 0.009 && (
+                                <div className="text-[10.5px] font-normal text-stone-500 dark:text-zinc-400">
+                                  Retenido: {formatCurrency(ret.retainedAmount || 0)}
+                                </div>
+                              )}
                             </td>
                             <td className="py-2.5 px-4 text-right whitespace-nowrap">
                               <button

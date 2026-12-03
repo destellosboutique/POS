@@ -545,7 +545,7 @@ const salesService: ISalesService = {
           refundMethod: input.refundMethod,
           reason: input.reason,
           items: input.items,
-          totalRefund: input.totalRefund,
+          ...(input.totalRefund !== undefined ? { totalRefund: input.totalRefund } : {}),
           actor,
         }),
       }

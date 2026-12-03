@@ -274,6 +274,17 @@ function mapSaleReturnItemRow(row) {
 }
 
 function mapSaleReturnRow(row, items = []) {
+  const totalRefund = Number(row.total_refund || 0);
+  const itemsSum = items.reduce((sum, it) => sum + Number(it.lineTotal || 0), 0);
+  const rawSubtotal =
+    row.items_subtotal !== undefined && row.items_subtotal !== null && Number(row.items_subtotal) > 0
+      ? Number(row.items_subtotal)
+      : Math.max(totalRefund, Number(itemsSum.toFixed(2)));
+  const rawRetained =
+    row.retained_amount !== undefined && row.retained_amount !== null
+      ? Number(row.retained_amount)
+      : Number(Math.max(0, rawSubtotal - totalRefund).toFixed(2));
+
   return {
     id: row.id,
     folio: row.folio,
@@ -285,7 +296,9 @@ function mapSaleReturnRow(row, items = []) {
     processedByName: row.processed_by_name,
     processedByUsuario: row.processed_by_usuario || '',
     refundMethod: row.refund_method,
-    totalRefund: Number(row.total_refund || 0),
+    itemsSubtotal: Number(rawSubtotal.toFixed(2)),
+    retainedAmount: Number(Math.max(0, rawRetained).toFixed(2)),
+    totalRefund: Number(totalRefund.toFixed(2)),
     reason: row.reason || '',
     items,
     createdAt: toIso(row.created_at),
@@ -2365,6 +2378,7 @@ app.post(
   asyncHandler(async (req, res) => {
     const saleId = req.params.id;
     const { refundMethod = 'Efectivo', reason = '', items = [] } = req.body || {};
+    const rawRequestedRefund = req.body?.totalRefund ?? req.body?.total_refund;
     const actor = resolveActor(req, req.body?.actor);
     const cleanReason = truncateStr(reason, 300);
 
@@ -2400,7 +2414,7 @@ app.post(
       }
 
       const [priorReturnRows] = await conn.query(
-        'SELECT id, total_refund FROM sale_returns WHERE sale_id = ? FOR UPDATE',
+        'SELECT id, total_refund, items_subtotal, retained_amount FROM sale_returns WHERE sale_id = ? FOR UPDATE',
         [saleId]
       );
 
@@ -2519,14 +2533,50 @@ app.post(
         (sum, r) => sum + Number(r.total_refund || 0),
         0
       );
+      const priorRetainedTotal = priorReturnRows.reduce(
+        (sum, r) => sum + Math.max(0, Number(r.retained_amount || 0)),
+        0
+      );
       const maxRemainingRefund = Number(Math.max(0, saleTotal - alreadyRefundedTotal).toFixed(2));
-      const totalRefund = allItemsReturned
-        ? maxRemainingRefund
-        : Math.min(maxRemainingRefund, Number(rawRefundSum.toFixed(2)));
+      const netRemainingValue = Number(
+        Math.max(0, saleTotal - alreadyRefundedTotal - priorRetainedTotal).toFixed(2)
+      );
+      const rawSumRounded = Number(rawRefundSum.toFixed(2));
+      const itemsSubtotal = allItemsReturned
+        ? Math.min(maxRemainingRefund, netRemainingValue > 0 ? netRemainingValue : rawSumRounded)
+        : Math.min(maxRemainingRefund, rawSumRounded);
+
+      if (itemsSubtotal <= 0) {
+        throw new HttpError(400, 'El subtotal de los artículos a devolver debe ser mayor a $0.00.');
+      }
+
+      let totalRefund = itemsSubtotal;
+      if (
+        rawRequestedRefund !== undefined &&
+        rawRequestedRefund !== null &&
+        rawRequestedRefund !== ''
+      ) {
+        const parsedRefund = Number(rawRequestedRefund);
+        if (!Number.isFinite(parsedRefund)) {
+          throw new HttpError(400, 'El monto a reembolsar es inválido.');
+        }
+        const roundedRefund = Number(parsedRefund.toFixed(2));
+        if (roundedRefund <= 0) {
+          throw new HttpError(400, 'El monto a reembolsar debe ser mayor a $0.00.');
+        }
+        if (roundedRefund > itemsSubtotal + 0.009) {
+          throw new HttpError(
+            400,
+            `El monto a reembolsar (${formatCurrency(roundedRefund)}) no puede ser mayor al subtotal de los artículos devueltos (${formatCurrency(itemsSubtotal)}).`
+          );
+        }
+        totalRefund = Math.min(itemsSubtotal, roundedRefund);
+      }
 
       if (totalRefund <= 0) {
         throw new HttpError(400, 'El importe calculado a reembolsar debe ser mayor a $0.00.');
       }
+      const retainedAmount = Number(Math.max(0, itemsSubtotal - totalRefund).toFixed(2));
 
       const counterKey = `return_${sale.branch_id}`;
       const [counterRows] = await conn.query(
@@ -2543,7 +2593,7 @@ app.post(
         [counterKey, sale.branch_id, nextSequence]
       );
 
-      // Reintegrar stock en la sucursal de la venta
+      // Reintegrar 100% de las unidades físicas en la sucursal de la venta
       for (const item of validatedReturnItems) {
         if (!item.productId) continue;
         const [invRows] = await conn.query(
@@ -2564,8 +2614,8 @@ app.post(
         `INSERT INTO sale_returns (
           id, folio, sale_id, sale_folio, branch_id, branch_name,
           processed_by_uid, processed_by_name, processed_by_usuario,
-          refund_method, total_refund, reason
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          refund_method, items_subtotal, retained_amount, total_refund, reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           returnId,
           returnFolio,
@@ -2577,6 +2627,8 @@ app.post(
           truncateStr(actor.nombreCompleto, 120),
           truncateStr(actor.usuario, 64),
           refundMethod,
+          itemsSubtotal,
+          retainedAmount,
           totalRefund,
           cleanReason,
         ]
@@ -2610,6 +2662,10 @@ app.post(
       );
 
       const totalUnits = validatedReturnItems.reduce((sum, it) => sum + it.quantity, 0);
+      const retentionNote =
+        retainedAmount > 0
+          ? `, retención/penalización: ${formatCurrency(retainedAmount)} sobre ${formatCurrency(itemsSubtotal)}`
+          : '';
       await insertAuditLog(conn, {
         userUid: actor.id,
         userName: actor.nombreCompleto,
@@ -2617,7 +2673,7 @@ app.post(
         branchId: sale.branch_id,
         branchName: sale.branch_name,
         actionType: 'DEVOLUCION_VENTA',
-        description: `Devolución ${returnFolio} sobre ticket ${sale.folio} por ${formatCurrency(totalRefund)} (${totalUnits} u. reintegradas a ${sale.branch_name}, reembolso: ${refundMethod}). Motivo: ${cleanReason}`,
+        description: `Devolución ${returnFolio} sobre ticket ${sale.folio} por ${formatCurrency(totalRefund)} (${totalUnits} u. reintegradas a ${sale.branch_name}, reembolso: ${refundMethod}${retentionNote}). Motivo: ${cleanReason}`,
       });
 
       const [retRows] = await conn.query('SELECT * FROM sale_returns WHERE id = ?', [returnId]);

@@ -288,6 +288,8 @@ CREATE TABLE IF NOT EXISTS sale_returns (
   processed_by_name VARCHAR(120) NOT NULL,
   processed_by_usuario VARCHAR(64) NOT NULL DEFAULT '',
   refund_method VARCHAR(24) NOT NULL,
+  items_subtotal DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  retained_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   total_refund DECIMAL(12, 2) NOT NULL,
   reason VARCHAR(300) NOT NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
@@ -296,6 +298,8 @@ CREATE TABLE IF NOT EXISTS sale_returns (
   INDEX idx_sale_returns_sale_created (sale_id, created_at),
   INDEX idx_sale_returns_branch_created (branch_id, created_at),
   CONSTRAINT chk_sale_returns_method CHECK (refund_method IN ('Efectivo', 'Tarjeta', 'Transferencia')),
+  CONSTRAINT chk_sale_returns_items_subtotal CHECK (items_subtotal >= 0),
+  CONSTRAINT chk_sale_returns_retained_amount CHECK (retained_amount >= 0),
   CONSTRAINT chk_sale_returns_total CHECK (total_refund > 0),
   CONSTRAINT fk_sale_returns_sale FOREIGN KEY (sale_id)
     REFERENCES sales (id) ON UPDATE CASCADE ON DELETE RESTRICT,

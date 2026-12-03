@@ -249,7 +249,7 @@ service cloud.firestore {
 
     function isValidSaleReturn(data) {
       return data.keys().hasAll(['id', 'folio', 'saleId', 'saleFolio', 'branchId', 'branchName', 'processedByUid', 'processedByName', 'processedByUsuario', 'refundMethod', 'totalRefund', 'reason', 'items', 'createdAt'])
-        && data.keys().hasOnly(['id', 'folio', 'saleId', 'saleFolio', 'branchId', 'branchName', 'processedByUid', 'processedByName', 'processedByUsuario', 'refundMethod', 'totalRefund', 'reason', 'items', 'createdAt'])
+        && data.keys().hasOnly(['id', 'folio', 'saleId', 'saleFolio', 'branchId', 'branchName', 'processedByUid', 'processedByName', 'processedByUsuario', 'refundMethod', 'itemsSubtotal', 'retainedAmount', 'totalRefund', 'reason', 'items', 'createdAt'])
         && isValidId(data.id)
         && data.folio is string && data.folio.size() >= 1 && data.folio.size() <= 48
         && isValidId(data.saleId)
@@ -260,7 +260,10 @@ service cloud.firestore {
         && data.processedByName is string && data.processedByName.size() >= 1 && data.processedByName.size() <= 120
         && data.processedByUsuario is string && data.processedByUsuario.size() >= 1 && data.processedByUsuario.size() <= 64
         && isValidPaymentMethod(data.refundMethod)
+        && (!('itemsSubtotal' in data.keys()) || ((data.itemsSubtotal is int || data.itemsSubtotal is float) && data.itemsSubtotal >= 0))
+        && (!('retainedAmount' in data.keys()) || ((data.retainedAmount is int || data.retainedAmount is float) && data.retainedAmount >= 0))
         && (data.totalRefund is int || data.totalRefund is float) && data.totalRefund > 0
+        && (!('itemsSubtotal' in data.keys()) || data.totalRefund <= data.itemsSubtotal)
         && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 300
         && isValidReturnItems(data.items)
         && data.createdAt is timestamp;

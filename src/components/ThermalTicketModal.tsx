@@ -504,14 +504,56 @@ export function ThermalTicketModal({
                 </div>
 
                 <div className="pt-2 space-y-1">
-                  <div className="flex justify-between text-sm font-bold pt-1 border-t border-black">
-                    <span>TOTAL REEMBOLSADO</span>
-                    <span>{formatCurrency(document.saleReturn.totalRefund)}</span>
-                  </div>
-                  <div className="pt-1 flex justify-between">
-                    <span>Método de reembolso</span>
-                    <span className="font-bold">{document.saleReturn.refundMethod}</span>
-                  </div>
+                  {(() => {
+                    const itemsSum = Number(
+                      document.saleReturn.items
+                        .reduce((sum, item) => sum + (Number(item.lineTotal) || 0), 0)
+                        .toFixed(2)
+                    );
+                    const effectiveSubtotal =
+                      typeof document.saleReturn.itemsSubtotal === 'number' &&
+                      document.saleReturn.itemsSubtotal > 0
+                        ? document.saleReturn.itemsSubtotal
+                        : Math.max(document.saleReturn.totalRefund, itemsSum);
+                    const effectiveRetained =
+                      typeof document.saleReturn.retainedAmount === 'number'
+                        ? Math.max(0, document.saleReturn.retainedAmount)
+                        : Number(
+                            Math.max(
+                              0,
+                              effectiveSubtotal - document.saleReturn.totalRefund
+                            ).toFixed(2)
+                          );
+                    const hasRetention =
+                      typeof document.saleReturn.retainedAmount === 'number'
+                        ? document.saleReturn.retainedAmount > 0.009
+                        : effectiveSubtotal - document.saleReturn.totalRefund > 0.019;
+
+                    return (
+                      <>
+                        {hasRetention && (
+                          <>
+                            <div className="flex justify-between">
+                              <span>Subtotal prendas</span>
+                              <span>{formatCurrency(effectiveSubtotal)}</span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span>Retención / Penalización</span>
+                              <span>-{formatCurrency(effectiveRetained)}</span>
+                            </div>
+                          </>
+                        )}
+                        <div className="flex justify-between text-sm font-bold pt-1 border-t border-black">
+                          <span>TOTAL REEMBOLSADO</span>
+                          <span>{formatCurrency(document.saleReturn.totalRefund)}</span>
+                        </div>
+                        <div className="pt-1 flex justify-between">
+                          <span>Método de reembolso</span>
+                          <span className="font-bold">{document.saleReturn.refundMethod}</span>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
 
                 <div className="mt-3 pt-2.5 border-t border-dashed border-black text-center text-[10px]">

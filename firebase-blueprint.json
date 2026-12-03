@@ -143,6 +143,8 @@
         "processedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "processedByUsuario": { "type": "string", "minLength": 1, "maxLength": 64 },
         "refundMethod": { "type": "string", "enum": ["Efectivo", "Tarjeta", "Transferencia"] },
+        "itemsSubtotal": { "type": "number" },
+        "retainedAmount": { "type": "number" },
         "totalRefund": { "type": "number" },
         "reason": { "type": "string", "minLength": 1, "maxLength": 300 },
         "items": { "type": "array" },

@@ -305,6 +305,8 @@ export interface SaleReturn {
   processedByName: string;
   processedByUsuario?: string;
   refundMethod: RefundMethod;
+  itemsSubtotal?: number;
+  retainedAmount?: number;
   totalRefund: number;
   reason: string;
   items: SaleReturnItem[];

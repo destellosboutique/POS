@@ -273,7 +273,7 @@ export interface CreateSaleReturnInput {
   refundMethod: RefundMethod;
   reason: string;
   items: CreateSaleReturnItemInput[];
-  totalRefund: number;
+  totalRefund?: number;
 }
 
 export interface CloseCashShiftInput {

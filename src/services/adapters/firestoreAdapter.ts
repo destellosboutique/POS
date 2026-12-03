@@ -1441,16 +1441,53 @@ const salesService: ISalesService = {
           (sum, r) => sum + (Number(r.totalRefund) || 0),
           0
         );
-        const maxRemainingRefund = Number(
-          Math.max(0, Number(currentSale.total || 0) - alreadyRefunded).toFixed(2)
+        const priorRetained = priorReturns.reduce((sum, r) => {
+          if (typeof r.retainedAmount === 'number' && Number.isFinite(r.retainedAmount)) {
+            return sum + Math.max(0, r.retainedAmount);
+          }
+          if (typeof r.itemsSubtotal === 'number' && Number.isFinite(r.itemsSubtotal)) {
+            return sum + Math.max(0, Number((r.itemsSubtotal - (Number(r.totalRefund) || 0)).toFixed(2)));
+          }
+          const rItemsSum = (r.items || []).reduce((s, it) => s + (Number(it.lineTotal) || 0), 0);
+          const diff = Number((rItemsSum - (Number(r.totalRefund) || 0)).toFixed(2));
+          return sum + (diff > 0.01 ? diff : 0);
+        }, 0);
+        const saleTotal = Number(currentSale.total || 0);
+        const maxRemainingRefund = Number(Math.max(0, saleTotal - alreadyRefunded).toFixed(2));
+        const netRemainingValue = Number(
+          Math.max(0, saleTotal - alreadyRefunded - priorRetained).toFixed(2)
         );
-        const totalRefund = allReturned
-          ? maxRemainingRefund
-          : Math.min(maxRemainingRefund, Number(rawRefundSum.toFixed(2)));
+        const rawSumRounded = Number(rawRefundSum.toFixed(2));
+        const itemsSubtotal = allReturned
+          ? Math.min(maxRemainingRefund, netRemainingValue > 0 ? netRemainingValue : rawSumRounded)
+          : Math.min(maxRemainingRefund, rawSumRounded);
+
+        if (itemsSubtotal <= 0) {
+          throw new Error('El subtotal de los artículos a devolver debe ser mayor a $0.00.');
+        }
+
+        let totalRefund = itemsSubtotal;
+        if (input.totalRefund !== undefined && input.totalRefund !== null) {
+          const parsedRefund = Number(input.totalRefund);
+          if (!Number.isFinite(parsedRefund)) {
+            throw new Error('El monto a reembolsar es inválido.');
+          }
+          const roundedRefund = Number(parsedRefund.toFixed(2));
+          if (roundedRefund <= 0) {
+            throw new Error('El monto a reembolsar debe ser mayor a $0.00.');
+          }
+          if (roundedRefund > itemsSubtotal + 0.009) {
+            throw new Error(
+              `El monto a reembolsar (${formatCurrency(roundedRefund)}) no puede ser mayor al subtotal de los artículos devueltos (${formatCurrency(itemsSubtotal)}).`
+            );
+          }
+          totalRefund = Math.min(itemsSubtotal, roundedRefund);
+        }
 
         if (totalRefund <= 0) {
           throw new Error('El importe a reembolsar debe ser mayor a $0.00.');
         }
+        const retainedAmount = Number(Math.max(0, itemsSubtotal - totalRefund).toFixed(2));
 
         const currentSeq = counterSnap.exists()
           ? Number(counterSnap.data()?.lastSequence) || 0
@@ -1508,6 +1545,8 @@ const salesService: ISalesService = {
           processedByName: truncateStr(actor.nombreCompleto, FIELD_LIMITS.DISPLAY_NAME_MAX),
           processedByUsuario: truncateStr(actor.usuario, FIELD_LIMITS.USERNAME_MAX),
           refundMethod: input.refundMethod,
+          itemsSubtotal,
+          retainedAmount,
           totalRefund,
           reason: cleanReason,
           items: validatedItems,
@@ -1517,6 +1556,10 @@ const salesService: ISalesService = {
         tx.set(returnRef, returnPayload);
 
         const totalUnits = validatedItems.reduce((sum, it) => sum + it.quantity, 0);
+        const retentionNote =
+          retainedAmount > 0
+            ? `, retención/penalización: ${formatCurrency(retainedAmount)} sobre ${formatCurrency(itemsSubtotal)}`
+            : '';
         tx.set(
           logRef,
           buildFirestoreAuditDoc({
@@ -1526,7 +1569,7 @@ const salesService: ISalesService = {
             branchId: currentSale.branchId,
             branchName: currentSale.branchName,
             actionType: 'DEVOLUCION_VENTA',
-            description: `Devolución ${assignedFolio} sobre ticket ${currentSale.folio} por ${formatCurrency(totalRefund)} (${totalUnits} u. reintegradas a ${currentSale.branchName}, reembolso: ${input.refundMethod}). Motivo: ${cleanReason}`,
+            description: `Devolución ${assignedFolio} sobre ticket ${currentSale.folio} por ${formatCurrency(totalRefund)} (${totalUnits} u. reintegradas a ${currentSale.branchName}, reembolso: ${input.refundMethod}${retentionNote}). Motivo: ${cleanReason}`,
           })
         );
 
