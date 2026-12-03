@@ -16,7 +16,11 @@ import {
 import { inventoryService } from '../services/dataProvider';
 import { formatCurrency, truncateStr } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
-import { useHardware } from '../context/HardwareContext';
+import {
+  STICKER_SIZE_DIMENSIONS,
+  useHardware,
+  type StickerSizeOption,
+} from '../context/HardwareContext';
 import { useBarcodeScanner } from '../hooks/useBarcodeScanner';
 import { playScanErrorBeep, playScanSuccessBeep } from '../lib/sound';
 import {
@@ -26,7 +30,7 @@ import {
   type ProductCategory,
   type StockMap,
 } from '../types/boutique';
-import { BarcodeGraphic, generateNextBoutiqueSku, sanitizeSkuValue } from './BarcodeGraphic';
+import { BarcodeGraphic, generateNextBoutiqueSku } from './BarcodeGraphic';
 import { BarcodeModal, type StickerBatchItem } from './BarcodeModal';
 import { ExcelImportModal } from './ExcelImportModal';
 
@@ -48,6 +52,7 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
 
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('Todas');
+  const [brandFilter, setBrandFilter] = useState<string>('Todas');
   const [selectedLocalBranch, setSelectedLocalBranch] = useState<BranchId>(
     operatingScope !== 'general'
       ? operatingScope
@@ -60,11 +65,28 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
     }
   }, [profile?.rol, operatingScope]);
 
+  const availableBrands = useMemo(() => {
+    const brandSet = new Set<string>();
+    for (const p of products) {
+      const b = (p.marca || '').trim();
+      if (b) brandSet.add(b);
+    }
+    return Array.from(brandSet).sort((a, b) =>
+      a.localeCompare(b, 'es', { sensitivity: 'base' })
+    );
+  }, [products]);
+
   useEffect(() => {
     if (categoryFilter !== 'Todas' && !categories.includes(categoryFilter)) {
       setCategoryFilter('Todas');
     }
   }, [categories, categoryFilter]);
+
+  useEffect(() => {
+    if (brandFilter !== 'Todas' && !availableBrands.includes(brandFilter)) {
+      setBrandFilter('Todas');
+    }
+  }, [availableBrands, brandFilter]);
 
   const { hardware } = useHardware();
   const [barcodeState, setBarcodeState] = useState<{
@@ -90,6 +112,8 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
     return products.filter((p) => {
       const matchesCat = categoryFilter === 'Todas' || p.category === categoryFilter;
       if (!matchesCat) return false;
+      const matchesBrand = brandFilter === 'Todas' || (p.marca || '').trim() === brandFilter;
+      if (!matchesBrand) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -103,7 +127,7 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
         p.size.toLowerCase().includes(q)
       );
     });
-  }, [products, search, categoryFilter]);
+  }, [products, search, categoryFilter, brandFilter]);
 
   if (!profile) return null;
 
@@ -150,6 +174,7 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
       if (!match) {
         playScanErrorBeep();
         setCategoryFilter('Todas');
+        setBrandFilter('Todas');
         setSearch(code);
         showToast('error', `No se encontró ningún producto con el código "${code}".`);
         return;
@@ -157,6 +182,7 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
 
       playScanSuccessBeep();
       setCategoryFilter('Todas');
+      setBrandFilter('Todas');
       setSearch(match.barcodeSKU || match.sku);
       setHighlightedProductId(match.id);
       setTimeout(() => {
@@ -262,17 +288,41 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
         </div>
       )}
 
-      {/* Search & Category Filters */}
-      <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-stone-400 dark:text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Buscar por SKU, modelo, marca, nombre, color o talla..."
-            className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 pl-10 pr-4 py-2 text-sm text-stone-900 dark:text-zinc-100 placeholder:text-stone-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
-          />
+      {/* Search, Brand & Category Filters */}
+      <div className="flex flex-col lg:flex-row gap-3 items-stretch lg:items-center justify-between">
+        <div className="flex flex-col sm:flex-row gap-3 flex-1">
+          <div className="relative flex-1 max-w-md">
+            <Search className="w-4 h-4 text-stone-400 dark:text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar por SKU, modelo, marca, nombre, color o talla..."
+              className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 pl-10 pr-4 py-2 text-sm text-stone-900 dark:text-zinc-100 placeholder:text-stone-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label
+              htmlFor="inventory-brand-filter"
+              className="text-xs font-medium text-stone-500 dark:text-zinc-400 whitespace-nowrap"
+            >
+              Marca:
+            </label>
+            <select
+              id="inventory-brand-filter"
+              value={brandFilter}
+              onChange={(e) => setBrandFilter(e.target.value)}
+              className="rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+            >
+              <option value="Todas">Todas las marcas</option>
+              {availableBrands.map((brand) => (
+                <option key={brand} value={brand}>
+                  {brand}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         <div className="flex items-center gap-1 p-1 rounded-lg bg-stone-100 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 overflow-x-auto">
@@ -351,6 +401,7 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
             onClick={() => {
               setSearch('');
               setCategoryFilter('Todas');
+              setBrandFilter('Todas');
             }}
             className="mt-4 px-4 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 cursor-pointer"
           >
@@ -365,6 +416,7 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
                 <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-xs font-medium text-stone-500 dark:text-zinc-400">
                   <th className="py-3 px-4 whitespace-nowrap">SKU</th>
                   <th className="py-3 px-4">Producto</th>
+                  <th className="py-3 px-4 whitespace-nowrap">Marca</th>
                   <th className="py-3 px-4 whitespace-nowrap">Detalles</th>
                   <th className="py-3 px-4 text-right whitespace-nowrap">Precio</th>
                   <th className="py-3 px-4 text-right whitespace-nowrap text-stone-900 dark:text-zinc-200">
@@ -406,9 +458,11 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
                         </div>
                         <div className="text-xs text-stone-500 dark:text-zinc-400 mt-0.5">
                           <span>{product.category}</span>
-                          {product.marca && <span> · {product.marca}</span>}
                           {product.estatusOriginal && <span> · {product.estatusOriginal}</span>}
                         </div>
+                      </td>
+                      <td className="py-3 px-4 text-xs text-stone-700 dark:text-zinc-300 whitespace-nowrap">
+                        {product.marca || '—'}
                       </td>
                       <td className="py-3 px-4 text-xs text-stone-600 dark:text-zinc-400 whitespace-nowrap">
                         <span>Talla {product.size}</span>
@@ -634,11 +688,13 @@ function ProductFormModal({
   onOpenStickers,
 }: ProductFormModalProps) {
   const { profile, branches, branchIds, categories, getBranchName } = useAuth();
+  const { hardware, updateHardware } = useHardware();
   const isEdit = Boolean(editingProduct);
   const isAdmin = profile?.rol === 'admin';
 
   const [sku, setSku] = useState(editingProduct?.sku || '');
   const [name, setName] = useState(editingProduct?.name || '');
+  const [marca, setMarca] = useState(editingProduct?.marca || '');
   const [category, setCategory] = useState<ProductCategory>(
     editingProduct?.category || categories[0] || 'General'
   );
@@ -664,9 +720,18 @@ function ProductFormModal({
     [existingProducts]
   );
 
+  const brandSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of existingProducts) {
+      const b = (p.marca || '').trim();
+      if (b) set.add(b);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+  }, [existingProducts]);
+
   if (!profile) return null;
 
-  const trimmedSku = sanitizeSkuValue(sku);
+  const trimmedSku = sku.replace(/[\r\n\t]+/g, '').trim();
   const livePreviewSku = trimmedSku || (!isEdit ? autoSuggestedSku : '');
 
   const handleGenerateSku = () => {
@@ -681,6 +746,7 @@ function ProductFormModal({
     const rawOrAutoSku = trimmedSku || (!isEdit ? generateNextBoutiqueSku(existingProducts) : '');
     const cleanSku = truncateStr(rawOrAutoSku, FIELD_LIMITS.SKU_MAX);
     const cleanName = truncateStr(name, FIELD_LIMITS.PRODUCT_NAME_MAX);
+    const cleanMarca = truncateStr(marca, FIELD_LIMITS.BRAND_MAX);
     const cleanSize = truncateStr(size, FIELD_LIMITS.SIZE_MAX);
     const cleanColor = truncateStr(color, FIELD_LIMITS.COLOR_MAX);
     const parsedPrice = Number(price);
@@ -734,6 +800,7 @@ function ProductFormModal({
         category,
         size: cleanSize,
         color: cleanColor,
+        marca: cleanMarca,
         price: finalPrice,
         stock: cleanStock,
       };
@@ -810,19 +877,39 @@ function ProductFormModal({
             </p>
 
             <div className="rounded-lg border border-stone-200 dark:border-zinc-700 bg-white p-4 text-center">
-              <p className="text-xs font-semibold text-stone-900 truncate">
-                {createdResult.product.name} · {formatCurrency(createdResult.product.price)}
-              </p>
-              <p className="text-[11px] text-stone-500 mb-2">
-                Talla {createdResult.product.size} · {createdResult.product.color}
+              <p className="text-sm font-bold font-mono-tabular text-black mb-1">
+                {formatCurrency(createdResult.product.price)}
               </p>
               <BarcodeGraphic
-                value={createdResult.product.sku}
+                value={createdResult.product.barcodeSKU || createdResult.product.sku}
                 width={1.45}
-                height={38}
+                height={40}
                 fontSize={10}
                 margin={2}
               />
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <label
+                htmlFor="created-product-sticker-size"
+                className="text-xs font-medium text-stone-600 dark:text-zinc-400 whitespace-nowrap"
+              >
+                Tamaño de etiqueta:
+              </label>
+              <select
+                id="created-product-sticker-size"
+                value={hardware.stickerSize}
+                onChange={(e) =>
+                  updateHardware({ stickerSize: e.target.value as StickerSizeOption })
+                }
+                className="flex-1 rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100"
+              >
+                {(Object.keys(STICKER_SIZE_DIMENSIONS) as StickerSizeOption[]).map((sizeKey) => (
+                  <option key={sizeKey} value={sizeKey}>
+                    {STICKER_SIZE_DIMENSIONS[sizeKey].label}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div className="flex flex-col sm:flex-row gap-3">
@@ -885,7 +972,7 @@ function ProductFormModal({
                   type="text"
                   maxLength={FIELD_LIMITS.SKU_MAX}
                   value={sku}
-                  onChange={(e) => setSku(sanitizeSkuValue(e.target.value))}
+                  onChange={(e) => setSku(e.target.value)}
                   placeholder={isEdit ? 'SKU del producto' : `Escanea código o deja vacío (${autoSuggestedSku})`}
                   className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
                 />
@@ -923,8 +1010,8 @@ function ProductFormModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5">
                 Nombre del producto *
               </label>
@@ -939,6 +1026,28 @@ function ProductFormModal({
               />
             </div>
 
+            <div>
+              <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5">
+                Marca
+              </label>
+              <input
+                type="text"
+                list="product-brand-suggestions"
+                maxLength={FIELD_LIMITS.BRAND_MAX}
+                value={marca}
+                onChange={(e) => setMarca(e.target.value)}
+                placeholder="Ej. Ragazza, Liz Minelli"
+                className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+              />
+              <datalist id="product-brand-suggestions">
+                {brandSuggestions.map((b) => (
+                  <option key={b} value={b} />
+                ))}
+              </datalist>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
             <div>
               <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5">
                 Categoría *
@@ -958,9 +1067,6 @@ function ProductFormModal({
                 ))}
               </select>
             </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5">
                 Talla *

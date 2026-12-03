@@ -1,10 +1,20 @@
 import { useMemo, useState } from 'react';
-import { Barcode, Check, CheckCircle2, ChevronLeft, ChevronRight, Copy, Printer, X } from 'lucide-react';
+import {
+  Barcode,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Printer,
+  X,
+} from 'lucide-react';
 import { formatCurrency } from '../lib/utils';
 import {
   STICKER_SIZE_DIMENSIONS,
   triggerHardwarePrint,
   useHardware,
+  type StickerSizeOption,
 } from '../context/HardwareContext';
 import type { Product } from '../types/boutique';
 import { BarcodeGraphic } from './BarcodeGraphic';
@@ -23,6 +33,101 @@ interface BarcodeModalProps {
   onClose: () => void;
 }
 
+interface StickerLayoutSpec {
+  previewAspectClass: string;
+  previewPriceClass: string;
+  previewWidth: number;
+  previewHeight: number;
+  previewFontSize: number;
+  previewSvgClass: string;
+  printPriceClass: string;
+  printWidth: number;
+  printHeight: number;
+  printFontSize: number;
+  printSvgClass: string;
+}
+
+const STICKER_LAYOUT_BY_SIZE: Record<StickerSizeOption, StickerLayoutSpec> = {
+  '40x20': {
+    previewAspectClass: 'aspect-[2/1] max-w-[260px]',
+    previewPriceClass: 'text-xs font-bold',
+    previewWidth: 1.35,
+    previewHeight: 28,
+    previewFontSize: 9,
+    previewSvgClass: 'max-w-full max-h-[48px] w-auto h-auto mx-auto',
+    printPriceClass: 'text-[8pt] font-bold',
+    printWidth: 1.35,
+    printHeight: 24,
+    printFontSize: 8,
+    printSvgClass: 'max-w-[37mm] max-h-[13.5mm] w-auto h-auto mx-auto',
+  },
+  '50x25': {
+    previewAspectClass: 'aspect-[2/1] max-w-[300px]',
+    previewPriceClass: 'text-sm font-bold',
+    previewWidth: 1.55,
+    previewHeight: 38,
+    previewFontSize: 10,
+    previewSvgClass: 'max-w-full max-h-[60px] w-auto h-auto mx-auto',
+    printPriceClass: 'text-[9.5pt] font-bold',
+    printWidth: 1.55,
+    printHeight: 32,
+    printFontSize: 9,
+    printSvgClass: 'max-w-[46mm] max-h-[16.5mm] w-auto h-auto mx-auto',
+  },
+  '50x30': {
+    previewAspectClass: 'aspect-[5/3] max-w-[300px]',
+    previewPriceClass: 'text-sm font-bold',
+    previewWidth: 1.6,
+    previewHeight: 46,
+    previewFontSize: 10.5,
+    previewSvgClass: 'max-w-full max-h-[76px] w-auto h-auto mx-auto',
+    printPriceClass: 'text-[10pt] font-bold',
+    printWidth: 1.6,
+    printHeight: 40,
+    printFontSize: 9.5,
+    printSvgClass: 'max-w-[46mm] max-h-[20mm] w-auto h-auto mx-auto',
+  },
+  '58x40': {
+    previewAspectClass: 'aspect-[58/40] max-w-[320px]',
+    previewPriceClass: 'text-base font-bold',
+    previewWidth: 1.75,
+    previewHeight: 54,
+    previewFontSize: 11,
+    previewSvgClass: 'max-w-full max-h-[96px] w-auto h-auto mx-auto',
+    printPriceClass: 'text-[11.5pt] font-bold',
+    printWidth: 1.75,
+    printHeight: 54,
+    printFontSize: 10.5,
+    printSvgClass: 'max-w-[53mm] max-h-[27mm] w-auto h-auto mx-auto',
+  },
+  '60x40': {
+    previewAspectClass: 'aspect-[3/2] max-w-[330px]',
+    previewPriceClass: 'text-base font-bold',
+    previewWidth: 1.8,
+    previewHeight: 56,
+    previewFontSize: 11,
+    previewSvgClass: 'max-w-full max-h-[98px] w-auto h-auto mx-auto',
+    printPriceClass: 'text-[12pt] font-bold',
+    printWidth: 1.8,
+    printHeight: 54,
+    printFontSize: 11,
+    printSvgClass: 'max-w-[55mm] max-h-[27mm] w-auto h-auto mx-auto',
+  },
+  '80x50': {
+    previewAspectClass: 'aspect-[8/5] max-w-[360px]',
+    previewPriceClass: 'text-lg font-bold',
+    previewWidth: 2.05,
+    previewHeight: 68,
+    previewFontSize: 12,
+    previewSvgClass: 'max-w-full max-h-[120px] w-auto h-auto mx-auto',
+    printPriceClass: 'text-[14pt] font-bold',
+    printWidth: 2.15,
+    printHeight: 70,
+    printFontSize: 12,
+    printSvgClass: 'max-w-[74mm] max-h-[34mm] w-auto h-auto mx-auto',
+  },
+};
+
 function getStickerBarcodeValue(product: Product): string {
   return (product.barcodeSKU || product.sku || '').trim();
 }
@@ -35,8 +140,9 @@ export function BarcodeModal({
   isTestLabel = false,
   onClose,
 }: BarcodeModalProps) {
-  const { hardware } = useHardware();
+  const { hardware, updateHardware } = useHardware();
   const stickerDims = STICKER_SIZE_DIMENSIONS[hardware.stickerSize];
+  const layout = STICKER_LAYOUT_BY_SIZE[hardware.stickerSize];
   const isBatchMode = Boolean(batchItems && batchItems.length > 0);
 
   const [copied, setCopied] = useState(false);
@@ -103,16 +209,6 @@ export function BarcodeModal({
     triggerHardwarePrint('sticker', hardware);
   };
 
-  const previewAspectClass =
-    hardware.stickerSize === '50x30'
-      ? 'aspect-[5/3] max-w-[310px]'
-      : hardware.stickerSize === '40x20'
-        ? 'aspect-[2/1] max-w-[260px]'
-        : 'aspect-[2/1] max-w-[300px]';
-
-  const isCompact40x20 = hardware.stickerSize === '40x20';
-  const isTall50x30 = hardware.stickerSize === '50x30';
-
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 sticker-print-overlay"
@@ -146,7 +242,7 @@ export function BarcodeModal({
           </button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-6 space-y-5 max-h-[82vh] overflow-y-auto">
           {justCreated && (
             <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-2.5 flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -162,10 +258,34 @@ export function BarcodeModal({
             </div>
           )}
 
-          {/* Adhesive Sticker Live Preview */}
+          {/* Label Size Selector */}
+          <div>
+            <label
+              htmlFor="barcode-modal-sticker-size"
+              className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
+            >
+              Tamaño de etiqueta (térmica / rollo)
+            </label>
+            <select
+              id="barcode-modal-sticker-size"
+              value={hardware.stickerSize}
+              onChange={(e) =>
+                updateHardware({ stickerSize: e.target.value as StickerSizeOption })
+              }
+              className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+            >
+              {(Object.keys(STICKER_SIZE_DIMENSIONS) as StickerSizeOption[]).map((opt) => (
+                <option key={opt} value={opt}>
+                  {STICKER_SIZE_DIMENSIONS[opt].label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Adhesive Sticker Live Preview (Barcode + Alphanumeric Code + Price ONLY) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px] text-stone-500 dark:text-zinc-400">
-              <span>Vista previa de etiqueta adhesiva (CODE128)</span>
+              <span>Vista previa de etiqueta (CODE128)</span>
               <span className="font-mono-tabular font-semibold text-stone-700 dark:text-zinc-300">
                 {stickerDims.shortLabel}
               </span>
@@ -173,40 +293,23 @@ export function BarcodeModal({
 
             <div className="rounded-lg border border-dashed border-stone-300 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 p-4 flex flex-col items-center gap-3">
               <div
-                className={`w-full ${previewAspectClass} rounded-md border border-stone-300 bg-white px-3 py-2 text-black shadow-xs flex flex-col justify-between overflow-hidden`}
+                className={`w-full ${layout.previewAspectClass} rounded-md border border-stone-300 bg-white px-3 py-2 text-black shadow-xs flex flex-col items-center justify-center gap-1 overflow-hidden`}
               >
-                <div>
-                  <div className="flex items-baseline justify-between gap-2">
-                    <p
-                      className={`${isCompact40x20 ? 'text-[11px]' : 'text-xs'} font-bold text-black truncate`}
-                    >
-                      {activePreviewProduct.name}
-                    </p>
-                    <p
-                      className={`font-mono-tabular ${isCompact40x20 ? 'text-[11px]' : 'text-xs'} font-bold text-black shrink-0`}
-                    >
-                      {formatCurrency(activePreviewProduct.price)}
-                    </p>
-                  </div>
-                  <p className="text-[10px] text-stone-700 truncate">
-                    {!isCompact40x20 && activePreviewProduct.category
-                      ? `${activePreviewProduct.category} · `
-                      : ''}
-                    T.{activePreviewProduct.size} · {activePreviewProduct.color}
-                  </p>
-                </div>
+                <p className={`font-mono-tabular ${layout.previewPriceClass} text-black leading-none`}>
+                  {formatCurrency(activePreviewProduct.price)}
+                </p>
 
-                <div className="flex items-center justify-center overflow-hidden">
+                <div className="w-full flex items-center justify-center overflow-hidden">
                   <BarcodeGraphic
                     value={activeBarcodeValue}
-                    width={1.55}
-                    height={isCompact40x20 ? 28 : isTall50x30 ? 40 : 34}
-                    fontSize={isCompact40x20 ? 9 : 10}
+                    width={layout.previewWidth}
+                    height={layout.previewHeight}
+                    fontSize={layout.previewFontSize}
                     margin={1}
                     textMargin={1}
                     lineColor="#000000"
                     displayValue
-                    className={`max-w-full ${isCompact40x20 ? 'max-h-[46px]' : isTall50x30 ? 'max-h-[66px]' : 'max-h-[56px]'} w-auto h-auto mx-auto`}
+                    className={layout.previewSvgClass}
                   />
                 </div>
               </div>
@@ -331,56 +434,30 @@ export function BarcodeModal({
         </div>
       </div>
 
-      {/* Print-Only Sequential Roll Adhesive Labels */}
+      {/* Print-Only Sequential Roll Adhesive Labels (Barcode + Alphanumeric Code + Price ONLY) */}
       <div className="hidden sticker-print-sheet" aria-hidden="true">
         {expandedStickers.map((item, index) => {
           const codeVal = getStickerBarcodeValue(item);
           return (
-            <div key={`${item.id}-${index}`} className="sticker-print-item">
-              <div>
-                <div className="flex items-baseline justify-between gap-1">
-                  <span
-                    className={`${
-                      isCompact40x20 ? 'text-[6pt]' : 'text-[7.2pt]'
-                    } font-bold leading-tight text-black truncate`}
-                  >
-                    {item.name}
-                  </span>
-                  <span
-                    className={`font-mono-tabular ${
-                      isCompact40x20 ? 'text-[6pt]' : 'text-[7.2pt]'
-                    } font-bold leading-tight text-black shrink-0`}
-                  >
-                    {formatCurrency(item.price)}
-                  </span>
-                </div>
-                <div
-                  className={`${
-                    isCompact40x20 ? 'text-[5.2pt]' : 'text-[6pt]'
-                  } leading-tight text-black truncate`}
-                >
-                  {!isCompact40x20 && item.category ? `${item.category} · ` : ''}
-                  T.{item.size} · {item.color}
-                </div>
+            <div
+              key={`${item.id}-${index}`}
+              className="sticker-print-item items-center justify-center text-center gap-0.5"
+            >
+              <div className={`font-mono-tabular ${layout.printPriceClass} leading-none text-black`}>
+                {formatCurrency(item.price)}
               </div>
 
-              <div className="flex items-center justify-center overflow-hidden">
+              <div className="w-full flex items-center justify-center overflow-hidden">
                 <BarcodeGraphic
                   value={codeVal}
-                  width={isCompact40x20 ? 1.5 : 1.6}
-                  height={isCompact40x20 ? 20 : isTall50x30 ? 30 : 24}
-                  fontSize={isCompact40x20 ? 7.5 : 8.5}
+                  width={layout.printWidth}
+                  height={layout.printHeight}
+                  fontSize={layout.printFontSize}
                   margin={0}
                   textMargin={1}
                   lineColor="#000000"
                   displayValue
-                  className={`w-auto ${
-                    isCompact40x20
-                      ? 'max-w-[37.5mm] max-h-[11.5mm]'
-                      : isTall50x30
-                        ? 'max-w-[46mm] max-h-[18mm]'
-                        : 'max-w-[46mm] max-h-[14mm]'
-                  } h-auto mx-auto`}
+                  className={layout.printSvgClass}
                 />
               </div>
             </div>

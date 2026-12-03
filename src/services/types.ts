@@ -129,6 +129,7 @@ export interface ProductUpsertInput {
   category: ProductCategory;
   size: string;
   color: string;
+  marca?: string;
   price: number;
   stock: StockMap;
 }

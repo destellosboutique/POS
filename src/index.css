@@ -96,6 +96,21 @@
   margin: 0;
 }
 
+@page sticker58x40 {
+  size: 58mm 40mm;
+  margin: 0;
+}
+
+@page sticker60x40 {
+  size: 60mm 40mm;
+  margin: 0;
+}
+
+@page sticker80x50 {
+  size: 80mm 50mm;
+  margin: 0;
+}
+
 @media print {
   .no-print {
     display: none !important;
@@ -228,6 +243,27 @@
     width: 40mm !important;
     height: 20mm !important;
     padding: 0.8mm 1.2mm !important;
+  }
+
+  html[data-sticker-size="58x40"] .sticker-print-item {
+    page: sticker58x40;
+    width: 58mm !important;
+    height: 40mm !important;
+    padding: 1.8mm 2.2mm !important;
+  }
+
+  html[data-sticker-size="60x40"] .sticker-print-item {
+    page: sticker60x40;
+    width: 60mm !important;
+    height: 40mm !important;
+    padding: 1.8mm 2.2mm !important;
+  }
+
+  html[data-sticker-size="80x50"] .sticker-print-item {
+    page: sticker80x50;
+    width: 80mm !important;
+    height: 50mm !important;
+    padding: 2.5mm 3mm !important;
   }
 
   .sticker-print-item * {

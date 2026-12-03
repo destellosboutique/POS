@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 
 export type TicketWidthOption = '80mm' | '58mm' | 'a4';
-export type StickerSizeOption = '50x25' | '50x30' | '40x20';
+export type StickerSizeOption = '50x25' | '50x30' | '40x20' | '58x40' | '60x40' | '80x50';
 export type PosScanActionOption = 'add_to_cart' | 'show_detail';
 
 export interface HardwareSettings {
@@ -31,24 +31,51 @@ export const STICKER_SIZE_DIMENSIONS: Record<
   '50x25': {
     widthMm: 50,
     heightMm: 25,
-    label: '50mm x 25mm (Estándar ropa/accesorios)',
-    shortLabel: '50mm × 25mm',
+    label: '50 × 25 mm (Estándar ropa / accesorios)',
+    shortLabel: '50 × 25 mm',
   },
   '50x30': {
     widthMm: 50,
     heightMm: 30,
-    label: '50mm x 30mm',
-    shortLabel: '50mm × 30mm',
+    label: '50 × 30 mm (Térmica compacta)',
+    shortLabel: '50 × 30 mm',
   },
   '40x20': {
     widthMm: 40,
     heightMm: 20,
-    label: '40mm x 20mm (Joyería/Tiaras)',
-    shortLabel: '40mm × 20mm',
+    label: '40 × 20 mm (Joyería / Tiaras)',
+    shortLabel: '40 × 20 mm',
+  },
+  '58x40': {
+    widthMm: 58,
+    heightMm: 40,
+    label: '58 × 40 mm (Térmica mediana)',
+    shortLabel: '58 × 40 mm',
+  },
+  '60x40': {
+    widthMm: 60,
+    heightMm: 40,
+    label: '60 × 40 mm (Térmica estándar)',
+    shortLabel: '60 × 40 mm',
+  },
+  '80x50': {
+    widthMm: 80,
+    heightMm: 50,
+    label: '80 × 50 mm (Etiqueta grande)',
+    shortLabel: '80 × 50 mm',
   },
 };
 
 const HARDWARE_STORAGE_KEY = 'boutique_terminal_hardware_v1';
+
+const VALID_STICKER_SIZES = new Set<StickerSizeOption>([
+  '50x25',
+  '50x30',
+  '40x20',
+  '58x40',
+  '60x40',
+  '80x50',
+]);
 
 function readStoredHardwareSettings(): HardwareSettings {
   if (typeof window === 'undefined') return DEFAULT_HARDWARE_SETTINGS;
@@ -62,9 +89,7 @@ function readStoredHardwareSettings(): HardwareSettings {
           ? parsed.ticketWidth
           : DEFAULT_HARDWARE_SETTINGS.ticketWidth,
       stickerSize:
-        parsed.stickerSize === '50x25' ||
-        parsed.stickerSize === '50x30' ||
-        parsed.stickerSize === '40x20'
+        parsed.stickerSize && VALID_STICKER_SIZES.has(parsed.stickerSize)
           ? parsed.stickerSize
           : DEFAULT_HARDWARE_SETTINGS.stickerSize,
       globalScannerEnabled:

@@ -560,14 +560,17 @@ const inventoryService: IInventoryService = {
   async createProduct(input, actor, branchId, branchName) {
     const prodId = generateId('prod');
     const prodRef = doc(db, 'products', prodId);
+    const cleanMarca = truncateStr(input.marca || '', FIELD_LIMITS.BRAND_MAX);
     const newProductRecord: Product = {
       id: prodId,
       sku: input.sku,
       barcodeSKU: input.sku,
+      codigoActual: input.sku,
       name: input.name,
       category: input.category,
       size: input.size,
       color: input.color,
+      ...(cleanMarca ? { marca: cleanMarca } : {}),
       price: input.price,
       stock: input.stock,
       createdByUid: actor.id,
@@ -578,10 +581,12 @@ const inventoryService: IInventoryService = {
       batch.set(prodRef, {
         sku: input.sku,
         barcodeSKU: input.sku,
+        codigoActual: input.sku,
         name: input.name,
         category: input.category,
         size: input.size,
         color: input.color,
+        marca: cleanMarca,
         price: input.price,
         stock: input.stock,
         createdByUid: actor.id,
@@ -597,7 +602,7 @@ const inventoryService: IInventoryService = {
           branchId,
           branchName,
           actionType: 'ALTA_PRODUCTO',
-          description: `Alta de nuevo producto "${input.name}" (Código de barras / SKU: ${input.sku}, Categoría: ${input.category}, Talla: ${input.size}, Color: ${input.color}, Precio: ${formatCurrency(input.price)}).`,
+          description: `Alta de nuevo producto "${input.name}" (Código de barras / SKU: ${input.sku}, Categoría: ${input.category}${cleanMarca ? `, Marca: ${cleanMarca}` : ''}, Talla: ${input.size}, Color: ${input.color}, Precio: ${formatCurrency(input.price)}).`,
         })
       );
       await batch.commit();
@@ -608,15 +613,18 @@ const inventoryService: IInventoryService = {
   },
 
   async updateProduct(productId, input, actor, branchId, branchName) {
+    const cleanMarca = truncateStr(input.marca || '', FIELD_LIMITS.BRAND_MAX);
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'products', productId), {
         sku: input.sku,
         barcodeSKU: input.sku,
+        codigoActual: input.sku,
         name: input.name,
         category: input.category,
         size: input.size,
         color: input.color,
+        marca: cleanMarca,
         price: input.price,
         stock: input.stock,
         updatedAt: serverTimestamp(),
@@ -630,7 +638,7 @@ const inventoryService: IInventoryService = {
           branchId,
           branchName,
           actionType: 'ALTA_PRODUCTO',
-          description: `Actualización de producto "${input.name}" (Código de barras / SKU: ${input.sku}, Precio: ${formatCurrency(input.price)}).`,
+          description: `Actualización de producto "${input.name}" (Código de barras / SKU: ${input.sku}${cleanMarca ? `, Marca: ${cleanMarca}` : ''}, Precio: ${formatCurrency(input.price)}).`,
         })
       );
       await batch.commit();

@@ -1307,6 +1307,7 @@ app.post(
       category,
       size = 'Única',
       color = '',
+      marca = '',
       price,
       stock = {},
       branchId = 'branch_1',
@@ -1317,6 +1318,7 @@ app.post(
     const cleanSku = truncateStr(sku, 64);
     const cleanName = truncateStr(name, 140);
     const cleanCategory = truncateStr(category || 'General', 64);
+    const cleanMarca = truncateStr(marca || '', 64);
     if (!cleanSku || !cleanName) {
       throw new HttpError(400, 'SKU / Código de barras y nombre son obligatorios.');
     }
@@ -1338,10 +1340,11 @@ app.post(
 
       await conn.query(
         `INSERT INTO products (
-          id, sku, barcode_sku, name, category_id, category_name, size, color, price, created_by_uid
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, sku, barcode_sku, codigo_actual, name, category_id, category_name, size, color, marca, price, created_by_uid
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           prodId,
+          cleanSku,
           cleanSku,
           cleanSku,
           cleanName,
@@ -1349,6 +1352,7 @@ app.post(
           cleanCategory,
           truncateStr(size, 32),
           truncateStr(color, 48),
+          cleanMarca,
           Number(price || 0),
           actor.id,
         ]
@@ -1363,7 +1367,7 @@ app.post(
         branchId,
         branchName,
         actionType: 'ALTA_PRODUCTO',
-        description: `Alta de nuevo producto "${cleanName}" (Código de barras / SKU: ${cleanSku}, Categoría: ${cleanCategory}, Talla: ${size}, Color: ${color}, Precio: ${formatCurrency(price)}).`,
+        description: `Alta de nuevo producto "${cleanName}" (Código de barras / SKU: ${cleanSku}, Categoría: ${cleanCategory}${cleanMarca ? `, Marca: ${cleanMarca}` : ''}, Talla: ${size}, Color: ${color}, Precio: ${formatCurrency(price)}).`,
       });
 
       const list = await loadProductsWithStock(conn, 'WHERE id = ?', [prodId]);
@@ -1429,7 +1433,7 @@ const bulkImportProductsHandler = asyncHandler(async (req, res) => {
           cleanBarcode,
           cleanBarcode,
           truncateStr(item.codigoModelo || '', 64),
-          truncateStr(item.codigoActual || '', 64),
+          truncateStr(item.codigoActual || cleanBarcode, 64),
           truncateStr(item.name, 140),
           catIdByName.get(cleanCategory) || null,
           cleanCategory,
@@ -1498,6 +1502,7 @@ app.put(
       category,
       size = 'Única',
       color = '',
+      marca,
       price,
       stock = {},
       branchId = 'branch_1',
@@ -1508,6 +1513,8 @@ app.put(
     const cleanSku = truncateStr(sku, 64);
     const cleanName = truncateStr(name, 140);
     const cleanCategory = truncateStr(category || 'General', 64);
+    const hasMarcaField = marca !== undefined;
+    const cleanMarca = hasMarcaField ? truncateStr(marca || '', 64) : null;
 
     await withTransaction(async (conn) => {
       const [existing] = await conn.query('SELECT id FROM products WHERE id = ? FOR UPDATE', [
@@ -1536,6 +1543,7 @@ app.put(
           category_name = ?,
           size = ?,
           color = ?,
+          marca = COALESCE(?, marca),
           price = ?,
           updated_at = CURRENT_TIMESTAMP(3)
         WHERE id = ?`,
@@ -1547,6 +1555,7 @@ app.put(
           cleanCategory,
           truncateStr(size, 32),
           truncateStr(color, 48),
+          cleanMarca,
           Number(price || 0),
           productId,
         ]
@@ -1561,7 +1570,7 @@ app.put(
         branchId,
         branchName,
         actionType: 'ALTA_PRODUCTO',
-        description: `Actualización de producto "${cleanName}" (Código de barras / SKU: ${cleanSku}, Precio: ${formatCurrency(price)}).`,
+        description: `Actualización de producto "${cleanName}" (Código de barras / SKU: ${cleanSku}${cleanMarca ? `, Marca: ${cleanMarca}` : ''}, Precio: ${formatCurrency(price)}).`,
       });
     });
 

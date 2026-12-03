@@ -131,6 +131,11 @@ function cleanCellText(value: unknown): string {
   return String(value).replace(/\s+/g, ' ').trim();
 }
 
+function cleanExactCodeCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  return String(value).replace(/[\r\n\t]+/g, '').trim();
+}
+
 export function parseExcelPrice(value: unknown): number {
   if (typeof value === 'number') {
     return Number.isFinite(value) && value >= 0 ? Number(value.toFixed(2)) : 0;
@@ -164,21 +169,29 @@ function shouldIgnoreSheetByName(sheetName: string): boolean {
   return false;
 }
 
+const PRIMARY_CODE_HEADERS = new Set([
+  'NUEVO CODIGO',
+  'NUEVOS CODIGOS',
+  'CODIGOS NUEVOS',
+  'CODIGO NUEVO',
+  'COD NUEVO',
+  'CODIGO_NUEVO',
+  'CODIGO ACTUAL',
+  'COD ACTUAL',
+  'CODIGO_ACTUAL',
+  'CODIGO PRODUCTO',
+  'COD PRODUCTO',
+  'CODIGO DE BARRAS',
+  'SKU',
+]);
+
 function findHeaderRowIndex(rows: unknown[][]): number {
   const maxScan = Math.min(rows.length, 25);
   for (let r = 0; r < maxScan; r++) {
     const row = rows[r];
     if (!Array.isArray(row)) continue;
     const normalized = row.map(normalizeTextKey);
-    const hasPrimaryCode = normalized.some(
-      (h) =>
-        h === 'CODIGO NUEVO' ||
-        h === 'CODIGO ACTUAL' ||
-        h === 'CODIGO PRODUCTO' ||
-        h === 'COD NUEVO' ||
-        h === 'COD ACTUAL' ||
-        h === 'COD PRODUCTO'
-    );
+    const hasPrimaryCode = normalized.some((h) => PRIMARY_CODE_HEADERS.has(h));
     if (hasPrimaryCode) {
       return r;
     }
@@ -211,7 +224,10 @@ function buildHeaderIndexMap(
       schemaHint === 'vestidos' &&
       rawNormalized.length > 5 &&
       !rawNormalized[5] &&
-      (rawNormalized.includes('CODIGO NUEVO') || rawNormalized.includes('ESTATUS'))
+      (rawNormalized.includes('CODIGO NUEVO') ||
+        rawNormalized.includes('NUEVO CODIGO') ||
+        rawNormalized.includes('CODIGO ACTUAL') ||
+        rawNormalized.includes('ESTATUS'))
     ) {
       rawNormalized[5] = 'COLOR';
     }
@@ -319,7 +335,7 @@ export function parseExcelWorkbook(buffer: ArrayBuffer, fileName: string): Parse
       ignoredSheets.push({
         sheetName,
         reason:
-          'No se detectaron encabezados compatibles (CODIGO NUEVO, CÓDIGO ACTUAL o CÓDIGO PRODUCTO).',
+          'No se detectaron encabezados compatibles (NUEVO CÓDIGO, CÓDIGO ACTUAL o CÓDIGO PRODUCTO).',
       });
       continue;
     }
@@ -345,21 +361,50 @@ export function parseExcelWorkbook(buffer: ArrayBuffer, fileName: string): Parse
       const hasAnyContent = row.some((cell) => cleanCellText(cell) !== '');
       if (!hasAnyContent) continue;
 
-      const codigoNuevo = cleanCellText(
-        getCellByAliases(row, headerMap, ['CODIGO NUEVO', 'COD NUEVO', 'CODIGO MODELO'])
+      const exactNewCode = cleanExactCodeCell(
+        getCellByAliases(row, headerMap, [
+          'NUEVO CODIGO',
+          'NUEVOS CODIGOS',
+          'CODIGOS NUEVOS',
+          'CODIGO NUEVO',
+          'COD NUEVO',
+          'CODIGO_NUEVO',
+          'CODIGO ACTUAL',
+          'COD ACTUAL',
+          'CODIGO_ACTUAL',
+        ])
       );
-      const codigoActual = cleanCellText(
-        getCellByAliases(row, headerMap, ['CODIGO ACTUAL', 'COD ACTUAL'])
+      const codigoProducto = cleanExactCodeCell(
+        getCellByAliases(row, headerMap, [
+          'CODIGO PRODUCTO',
+          'COD PRODUCTO',
+          'CODIGO DE BARRAS',
+          'SKU',
+        ])
       );
-      const codigoProducto = cleanCellText(
-        getCellByAliases(row, headerMap, ['CODIGO PRODUCTO', 'COD PRODUCTO'])
+      const codigoModeloCol = cleanCellText(
+        getCellByAliases(row, headerMap, [
+          'CODIGO MODELO',
+          'COD MODELO',
+          'MODELO',
+          'CODIGO ANTERIOR',
+        ])
       );
+      const resolvedExactCode = exactNewCode || codigoProducto;
 
       const articulo = cleanCellText(getCellByAliases(row, headerMap, ['ARTICULO']));
       const descripcion = cleanCellText(
         getCellByAliases(row, headerMap, ['DESCRIPCION', 'NOMBRE', 'PRODUCTO', 'MODELO'])
       );
-      const marca = cleanCellText(getCellByAliases(row, headerMap, ['MARCA']));
+      const marca = cleanCellText(
+        getCellByAliases(row, headerMap, [
+          'MARCA',
+          'MARCA / DISENADOR',
+          'DISENADOR',
+          'FABRICANTE',
+          'BRAND',
+        ])
+      );
       const estilo = cleanCellText(getCellByAliases(row, headerMap, ['ESTILO']));
       const especificacionesCol = cleanCellText(
         getCellByAliases(row, headerMap, ['ESPECIFICACIONES', 'DETALLES', 'OBSERVACIONES', 'NOTAS'])
@@ -374,16 +419,15 @@ export function parseExcelWorkbook(buffer: ArrayBuffer, fileName: string): Parse
       const rawStatus = cleanCellText(getCellByAliases(row, headerMap, ['ESTATUS', 'STATUS', 'ESTADO']));
 
       const hasUsefulIdentity = Boolean(
-        codigoNuevo || codigoActual || codigoProducto || articulo || descripcion || marca || estilo
+        resolvedExactCode || codigoModeloCol || articulo || descripcion || marca || estilo
       );
       if (!hasUsefulIdentity) continue;
 
       // Skip Excel summary lines like "TOTAL" when no product code is attached
       const firstNonEmpty = cleanCellText(row.find((c) => cleanCellText(c) !== ''));
       if (
-        !codigoNuevo &&
-        !codigoActual &&
-        !codigoProducto &&
+        !resolvedExactCode &&
+        !codigoModeloCol &&
         /^TOTAL\b/i.test(firstNonEmpty)
       ) {
         continue;
@@ -399,7 +443,7 @@ export function parseExcelWorkbook(buffer: ArrayBuffer, fileName: string): Parse
       let explicitQty: number | null = null;
 
       if (schema === 'ceremonia') {
-        codigoModelo = codigoProducto || codigoNuevo || codigoActual;
+        codigoModelo = codigoProducto || codigoModeloCol || exactNewCode;
         price = parseExcelPrice(
           getCellByAliases(row, headerMap, ['PRECIO FINAL', 'PRECIO VENTA', 'PRECIO'])
         );
@@ -427,7 +471,7 @@ export function parseExcelWorkbook(buffer: ArrayBuffer, fileName: string): Parse
           explicitQty = parseExcelQty(cVal) ?? 0;
         }
       } else if (schema === 'accesorios') {
-        codigoModelo = codigoNuevo || codigoProducto || codigoActual;
+        codigoModelo = codigoModeloCol || codigoProducto || exactNewCode;
         price = parseExcelPrice(
           getCellByAliases(row, headerMap, ['PRECIO', 'PRECIO FINAL', 'PRECIO VENTA'])
         );
@@ -449,7 +493,7 @@ export function parseExcelWorkbook(buffer: ArrayBuffer, fileName: string): Parse
           'Sin color';
         size = tallaCol || tamanoCol || largoCol || 'Unitalla';
 
-        const titleParts = [articulo || descripcion || sheetName, estilo, codigoModelo].filter(
+        const titleParts = [articulo || descripcion || sheetName, estilo, codigoModelo || exactNewCode].filter(
           (v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx
         );
         name = titleParts.join(' · ') || sheetName;
@@ -463,7 +507,7 @@ export function parseExcelWorkbook(buffer: ArrayBuffer, fileName: string): Parse
         }
       } else {
         // Esquema A: Vestidos (XV, XV SENCILLOS, NOVIA, VESTIDOS NOCHE)
-        codigoModelo = codigoNuevo || codigoProducto || codigoActual;
+        codigoModelo = codigoModeloCol || codigoProducto || exactNewCode;
         price = parseExcelPrice(
           getCellByAliases(row, headerMap, ['PRECIO', 'PRECIO FINAL', 'PRECIO VENTA'])
         );
@@ -480,7 +524,7 @@ export function parseExcelWorkbook(buffer: ArrayBuffer, fileName: string): Parse
           sheetName,
           marca,
           estilo,
-          codigoModelo || codigoActual,
+          codigoModelo || exactNewCode,
         ].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx);
         name = dressNameParts.join(' · ') || sheetName;
       }
@@ -499,7 +543,7 @@ export function parseExcelWorkbook(buffer: ArrayBuffer, fileName: string): Parse
         schema,
         excelRowNumber: r + 1,
         codigoModelo: truncateStr(codigoModelo, FIELD_LIMITS.MODEL_CODE_MAX),
-        codigoActual: truncateStr(codigoActual, FIELD_LIMITS.SKU_MAX),
+        codigoActual: truncateStr(resolvedExactCode, FIELD_LIMITS.SKU_MAX),
         name: truncateStr(name, FIELD_LIMITS.PRODUCT_NAME_MAX),
         size: truncateStr(size || 'Unitalla', FIELD_LIMITS.SIZE_MAX),
         color: truncateStr(color || 'Sin color', FIELD_LIMITS.COLOR_MAX),
@@ -560,10 +604,13 @@ function buildUniqueCode128Sku(
   row: ParsedExcelRow,
   usedSkus: Set<string>
 ): string {
-  const actualClean = sanitizeSkuValue(row.codigoActual).slice(0, FIELD_LIMITS.SKU_MAX);
-  if (actualClean && !usedSkus.has(actualClean)) {
-    usedSkus.add(actualClean);
-    return actualClean;
+  const exactCode = row.codigoActual.replace(/[\r\n\t]+/g, '').trim().slice(0, FIELD_LIMITS.SKU_MAX);
+  if (exactCode) {
+    usedSkus.add(exactCode);
+    usedSkus.add(exactCode.toLowerCase());
+    const sanitized = sanitizeSkuValue(exactCode);
+    if (sanitized) usedSkus.add(sanitized);
+    return exactCode;
   }
 
   const modelPart = sanitizeSkuValue(row.codigoModelo || row.sheetName || 'PRD').slice(0, 28);
@@ -573,8 +620,9 @@ function buildUniqueCode128Sku(
   const combinedBase = [modelPart, sizePart, colorPart].filter(Boolean).join('-').slice(0, FIELD_LIMITS.SKU_MAX);
   const baseCandidate = combinedBase || `BTQ-IMP-${row.excelRowNumber}`;
 
-  if (!usedSkus.has(baseCandidate)) {
+  if (!usedSkus.has(baseCandidate) && !usedSkus.has(baseCandidate.toLowerCase())) {
     usedSkus.add(baseCandidate);
+    usedSkus.add(baseCandidate.toLowerCase());
     return baseCandidate;
   }
 
@@ -583,8 +631,9 @@ function buildUniqueCode128Sku(
     const suffix = `-${seq}`;
     const trimmedBase = baseCandidate.slice(0, FIELD_LIMITS.SKU_MAX - suffix.length);
     const candidate = `${trimmedBase}${suffix}`;
-    if (!usedSkus.has(candidate)) {
+    if (!usedSkus.has(candidate) && !usedSkus.has(candidate.toLowerCase())) {
       usedSkus.add(candidate);
+      usedSkus.add(candidate.toLowerCase());
       return candidate;
     }
     seq += 1;
@@ -630,8 +679,15 @@ export function resolveImportPlan(options: ResolveImportOptions): ResolvedImport
   const selectedSet = new Set(selectedSheetNames);
   const usedSkus = new Set<string>();
   for (const p of existingProducts) {
-    if (p.sku) usedSkus.add(sanitizeSkuValue(p.sku));
-    if (p.barcodeSKU) usedSkus.add(sanitizeSkuValue(p.barcodeSKU));
+    for (const raw of [p.sku, p.barcodeSKU, p.codigoActual]) {
+      if (!raw) continue;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      usedSkus.add(trimmed);
+      usedSkus.add(trimmed.toLowerCase());
+      const sanitized = sanitizeSkuValue(trimmed);
+      if (sanitized) usedSkus.add(sanitized);
+    }
   }
 
   const branchNameMap = new Map<string, string>();

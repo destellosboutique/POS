@@ -18,6 +18,11 @@ import {
   type ParsedWorkbookResult,
 } from '../lib/excelInventoryImporter';
 import { useAuth } from '../context/AuthContext';
+import {
+  STICKER_SIZE_DIMENSIONS,
+  useHardware,
+  type StickerSizeOption,
+} from '../context/HardwareContext';
 import { FIELD_LIMITS, type BranchId, type Product } from '../types/boutique';
 import type { StickerBatchItem } from './BarcodeModal';
 
@@ -39,6 +44,7 @@ export function ExcelImportModal({
   onPrintBatchStickers,
 }: ExcelImportModalProps) {
   const { profile, branchList, categories } = useAuth();
+  const { hardware, updateHardware } = useHardware();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [parsingFile, setParsingFile] = useState(false);
@@ -156,7 +162,7 @@ export function ExcelImportModal({
       const parsed = parseExcelWorkbook(buffer, file.name);
       if (parsed.sheets.length === 0) {
         setParseError(
-          'No se encontraron pestañas con encabezados válidos (CODIGO NUEVO, CÓDIGO ACTUAL o CÓDIGO PRODUCTO) y filas de productos.'
+          'No se encontraron pestañas con encabezados válidos (NUEVO CÓDIGO, CÓDIGO ACTUAL o CÓDIGO PRODUCTO) y filas de productos.'
         );
         setWorkbookData(null);
         return;
@@ -245,7 +251,7 @@ export function ExcelImportModal({
         price: item.row.price,
         stock: item.stock,
         codigoModelo: item.row.codigoModelo,
-        codigoActual: item.row.codigoActual,
+        codigoActual: item.row.codigoActual || item.barcodeSKU,
         marca: item.row.marca,
         especificaciones: item.row.especificaciones,
         estatusOriginal: item.estatusOriginal,
@@ -328,7 +334,7 @@ export function ExcelImportModal({
                 Importador Inteligente de Inventario (.xlsx)
               </h2>
               <p className="text-xs text-stone-500 dark:text-zinc-400 truncate">
-                Lectura multi-pestaña, detección automática de encabezados y generación de códigos CODE128 únicos.
+                Lectura multi-pestaña, detección de encabezados, lectura de MARCA y conservación exacta de códigos del Excel.
               </p>
             </div>
           </div>
@@ -387,18 +393,42 @@ export function ExcelImportModal({
                   </p>
                 )}
               </div>
-              <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
+              <div className="pt-2 flex flex-col items-center gap-3">
                 {onPrintBatchStickers && completedSummary.importedBatchItems.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => onPrintBatchStickers(completedSummary.importedBatchItems)}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-stone-900 dark:text-zinc-100 hover:bg-stone-50 dark:hover:bg-zinc-800 text-sm font-medium cursor-pointer"
-                  >
-                    <Barcode className="w-4 h-4 text-amber-700 dark:text-amber-400" />
-                    <span>
-                      Imprimir Etiquetas ({completedSummary.importedBatchItems.length})
-                    </span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    <div className="flex items-center gap-2">
+                      <label
+                        htmlFor="excel-import-sticker-size"
+                        className="text-xs font-medium text-stone-600 dark:text-zinc-400 whitespace-nowrap"
+                      >
+                        Tamaño etiqueta:
+                      </label>
+                      <select
+                        id="excel-import-sticker-size"
+                        value={hardware.stickerSize}
+                        onChange={(e) =>
+                          updateHardware({ stickerSize: e.target.value as StickerSizeOption })
+                        }
+                        className="rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100"
+                      >
+                        {(Object.keys(STICKER_SIZE_DIMENSIONS) as StickerSizeOption[]).map((sizeKey) => (
+                          <option key={sizeKey} value={sizeKey}>
+                            {STICKER_SIZE_DIMENSIONS[sizeKey].label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onPrintBatchStickers(completedSummary.importedBatchItems)}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-stone-900 dark:text-zinc-100 hover:bg-stone-50 dark:hover:bg-zinc-800 text-sm font-medium cursor-pointer"
+                    >
+                      <Barcode className="w-4 h-4 text-amber-700 dark:text-amber-400" />
+                      <span>
+                        Imprimir Etiquetas ({completedSummary.importedBatchItems.length})
+                      </span>
+                    </button>
+                  </div>
                 )}
                 <button
                   type="button"
