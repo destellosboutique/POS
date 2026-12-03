@@ -14,7 +14,11 @@ import {
   EFFECTIVE_LAYAWAY_STATUS_LABELS,
   exportReportToExcel,
   extractUniqueBrands,
+  extractUniqueCategories,
+  extractUniqueColors,
   NO_BRAND_TOKEN,
+  NO_CATEGORY_TOKEN,
+  NO_COLOR_TOKEN,
   type LayawayReportStatusFilter,
   type ReportType,
 } from '../lib/reportGenerator';
@@ -99,7 +103,9 @@ export function ReportGeneratorModal({
   const [branchFilter, setBranchFilter] = useState<'ALL' | BranchId>(
     operatingScope !== 'general' ? operatingScope : 'ALL'
   );
+  const [categoryFilter, setCategoryFilter] = useState<'ALL' | string>('ALL');
   const [brandFilter, setBrandFilter] = useState<'ALL' | string>('ALL');
+  const [colorFilter, setColorFilter] = useState<'ALL' | string>('ALL');
   const [layawayStatusFilter, setLayawayStatusFilter] =
     useState<LayawayReportStatusFilter>('ALL');
   const [startDate, setStartDate] = useState<string>('');
@@ -109,6 +115,14 @@ export function ReportGeneratorModal({
 
   const { brands, hasUnbranded } = useMemo(
     () => extractUniqueBrands(products),
+    [products]
+  );
+  const { categories, hasUncategorized } = useMemo(
+    () => extractUniqueCategories(products),
+    [products]
+  );
+  const { colors, hasUncolored } = useMemo(
+    () => extractUniqueColors(products),
     [products]
   );
 
@@ -155,7 +169,9 @@ export function ReportGeneratorModal({
         filters: {
           reportType,
           branchId: branchFilter,
+          category: categoryFilter,
           brand: brandFilter,
+          color: colorFilter,
           layawayStatus: layawayStatusFilter,
           startDate,
           endDate,
@@ -169,7 +185,9 @@ export function ReportGeneratorModal({
       branches,
       reportType,
       branchFilter,
+      categoryFilter,
       brandFilter,
+      colorFilter,
       layawayStatusFilter,
       startDate,
       endDate,
@@ -311,33 +329,102 @@ export function ReportGeneratorModal({
               </select>
             </div>
 
-            {/* Brand Filter (Inventory) */}
+            {/* Category, Brand & Color Combinable Filters (Inventory) */}
             {reportType === 'inventory' && (
-              <div className="min-w-[190px] flex-1 sm:flex-initial">
-                <label
-                  htmlFor="report-brand-filter"
-                  className="block text-[11px] font-medium text-stone-600 dark:text-zinc-400 mb-1"
-                >
-                  Marca
-                </label>
-                <select
-                  id="report-brand-filter"
-                  value={brandFilter}
-                  onChange={(e) => {
-                    setBrandFilter(e.target.value);
-                    setExportMessage(null);
-                  }}
-                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100"
-                >
-                  <option value="ALL">Todas las marcas</option>
-                  {brands.map((brand) => (
-                    <option key={brand} value={brand}>
-                      {brand}
-                    </option>
-                  ))}
-                  {hasUnbranded && <option value={NO_BRAND_TOKEN}>Sin marca</option>}
-                </select>
-              </div>
+              <>
+                <div className="min-w-[180px] flex-1 sm:flex-initial">
+                  <label
+                    htmlFor="report-category-filter"
+                    className="block text-[11px] font-medium text-stone-600 dark:text-zinc-400 mb-1"
+                  >
+                    Categoría
+                  </label>
+                  <select
+                    id="report-category-filter"
+                    value={categoryFilter}
+                    onChange={(e) => {
+                      setCategoryFilter(e.target.value);
+                      setExportMessage(null);
+                    }}
+                    className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100"
+                  >
+                    <option value="ALL">Todas las categorías</option>
+                    {categories.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                    {hasUncategorized && <option value={NO_CATEGORY_TOKEN}>Sin categoría</option>}
+                  </select>
+                </div>
+
+                <div className="min-w-[180px] flex-1 sm:flex-initial">
+                  <label
+                    htmlFor="report-brand-filter"
+                    className="block text-[11px] font-medium text-stone-600 dark:text-zinc-400 mb-1"
+                  >
+                    Marca
+                  </label>
+                  <select
+                    id="report-brand-filter"
+                    value={brandFilter}
+                    onChange={(e) => {
+                      setBrandFilter(e.target.value);
+                      setExportMessage(null);
+                    }}
+                    className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100"
+                  >
+                    <option value="ALL">Todas las marcas</option>
+                    {brands.map((brand) => (
+                      <option key={brand} value={brand}>
+                        {brand}
+                      </option>
+                    ))}
+                    {hasUnbranded && <option value={NO_BRAND_TOKEN}>Sin marca</option>}
+                  </select>
+                </div>
+
+                <div className="min-w-[180px] flex-1 sm:flex-initial">
+                  <label
+                    htmlFor="report-color-filter"
+                    className="block text-[11px] font-medium text-stone-600 dark:text-zinc-400 mb-1"
+                  >
+                    Color
+                  </label>
+                  <select
+                    id="report-color-filter"
+                    value={colorFilter}
+                    onChange={(e) => {
+                      setColorFilter(e.target.value);
+                      setExportMessage(null);
+                    }}
+                    className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100"
+                  >
+                    <option value="ALL">Todos los colores</option>
+                    {colors.map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}
+                      </option>
+                    ))}
+                    {hasUncolored && <option value={NO_COLOR_TOKEN}>Sin color</option>}
+                  </select>
+                </div>
+
+                {(categoryFilter !== 'ALL' || brandFilter !== 'ALL' || colorFilter !== 'ALL') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCategoryFilter('ALL');
+                      setBrandFilter('ALL');
+                      setColorFilter('ALL');
+                      setExportMessage(null);
+                    }}
+                    className="px-2.5 py-2 rounded-lg border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-medium text-stone-700 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Limpiar filtros
+                  </button>
+                )}
+              </>
             )}
 
             {/* Layaway Status Filter */}
@@ -480,9 +567,17 @@ export function ReportGeneratorModal({
                   {reportType === 'inventory' && (
                     <>
                       {' '}
+                      · Categoría:{' '}
+                      <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                        {reportData.categoryScopeLabel}
+                      </span>{' '}
                       · Marca:{' '}
                       <span className="font-semibold text-stone-900 dark:text-zinc-100">
                         {reportData.brandScopeLabel}
+                      </span>{' '}
+                      · Color:{' '}
+                      <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                        {reportData.colorScopeLabel}
                       </span>
                     </>
                   )}

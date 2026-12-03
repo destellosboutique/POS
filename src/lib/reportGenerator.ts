@@ -23,13 +23,17 @@ export type LayawayReportStatusFilter = 'ALL' | LayawayStatus | 'vencido';
 export interface ReportFilterOptions {
   reportType: ReportType;
   branchId: 'ALL' | BranchId;
+  category: 'ALL' | string; // exact/normalized category string, or '__SIN_CATEGORIA__'
   brand: 'ALL' | string; // exact brand string, or '__SIN_MARCA__'
+  color: 'ALL' | string; // normalized color key, or '__SIN_COLOR__'
   layawayStatus: LayawayReportStatusFilter;
   startDate: string; // YYYY-MM-DD or ''
   endDate: string; // YYYY-MM-DD or ''
 }
 
+export const NO_CATEGORY_TOKEN = '__SIN_CATEGORIA__';
 export const NO_BRAND_TOKEN = '__SIN_MARCA__';
+export const NO_COLOR_TOKEN = '__SIN_COLOR__';
 
 export interface BrandSummaryRow {
   marca: string;
@@ -153,7 +157,9 @@ export interface GeneratedReportData {
   generatedAtLabel: string;
   todayIso: string;
   branchScopeLabel: string;
+  categoryScopeLabel: string;
   brandScopeLabel: string;
+  colorScopeLabel: string;
   dateRangeLabel: string;
   layawayStatusScopeLabel: string;
   inventoryRows: InventoryReportRow[];
@@ -179,6 +185,22 @@ function isDateWithinRange(dateIso: string, startDate: string, endDate: string):
   return true;
 }
 
+export function normalizeAttributeKey(value: string | null | undefined): string {
+  return (value || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('es');
+}
+
+export function formatTitleCaseAttribute(value: string): string {
+  const collapsed = value.trim().replace(/\s+/g, ' ');
+  if (!collapsed) return '';
+  return collapsed
+    .split(' ')
+    .map((word) => {
+      const lower = word.toLocaleLowerCase('es');
+      return lower.charAt(0).toLocaleUpperCase('es') + lower.slice(1);
+    })
+    .join(' ');
+}
+
 export function extractUniqueBrands(products: Product[]): { brands: string[]; hasUnbranded: boolean } {
   const set = new Set<string>();
   let hasUnbranded = false;
@@ -192,6 +214,49 @@ export function extractUniqueBrands(products: Product[]): { brands: string[]; ha
   }
   const brands = Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
   return { brands, hasUnbranded };
+}
+
+export function extractUniqueCategories(products: Product[]): {
+  categories: string[];
+  hasUncategorized: boolean;
+} {
+  const map = new Map<string, string>();
+  let hasUncategorized = false;
+  for (const p of products) {
+    const collapsed = (p.category || '').trim().replace(/\s+/g, ' ');
+    const key = collapsed.toLocaleLowerCase('es');
+    if (key) {
+      if (!map.has(key)) {
+        map.set(key, collapsed);
+      }
+    } else {
+      hasUncategorized = true;
+    }
+  }
+  const categories = Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'es'));
+  return { categories, hasUncategorized };
+}
+
+export function extractUniqueColors(products: Product[]): {
+  colors: { value: string; label: string }[];
+  hasUncolored: boolean;
+} {
+  const map = new Map<string, string>();
+  let hasUncolored = false;
+  for (const p of products) {
+    const key = normalizeAttributeKey(p.color);
+    if (key) {
+      if (!map.has(key)) {
+        map.set(key, formatTitleCaseAttribute(p.color));
+      }
+    } else {
+      hasUncolored = true;
+    }
+  }
+  const colors = Array.from(map.entries())
+    .map(([value, label]) => ({ value, label }))
+    .sort((a, b) => a.label.localeCompare(b.label, 'es'));
+  return { colors, hasUncolored };
 }
 
 export function buildReportData(params: {
@@ -221,12 +286,26 @@ export function buildReportData(params: {
       ? 'Todas las sucursales'
       : branchMap.get(filters.branchId)?.name || filters.branchId;
 
+  const categoryScopeLabel =
+    filters.category === 'ALL'
+      ? 'Todas las categorías'
+      : filters.category === NO_CATEGORY_TOKEN
+        ? 'Sin categoría'
+        : filters.category;
+
   const brandScopeLabel =
     filters.brand === 'ALL'
       ? 'Todas las marcas'
       : filters.brand === NO_BRAND_TOKEN
         ? 'Sin marca'
         : filters.brand;
+
+  const colorScopeLabel =
+    filters.color === 'ALL'
+      ? 'Todos los colores'
+      : filters.color === NO_COLOR_TOKEN
+        ? 'Sin color'
+        : formatTitleCaseAttribute(filters.color);
 
   const dateRangeLabel =
     filters.startDate && filters.endDate
@@ -243,19 +322,48 @@ export function buildReportData(params: {
       : EFFECTIVE_LAYAWAY_STATUS_LABELS[filters.layawayStatus];
 
   // 1. Inventory rows
-  const applyBrandFilter = filters.reportType === 'inventory';
+  const applyInventoryAttrFilters = filters.reportType === 'inventory';
   const inventoryRows: InventoryReportRow[] = [];
   const brandAcc = new Map<string, BrandSummaryRow>();
+
+  const targetCategoryKey =
+    filters.category !== 'ALL' && filters.category !== NO_CATEGORY_TOKEN
+      ? normalizeAttributeKey(filters.category)
+      : '';
+  const targetColorKey =
+    filters.color !== 'ALL' && filters.color !== NO_COLOR_TOKEN
+      ? normalizeAttributeKey(filters.color)
+      : '';
 
   for (const p of products) {
     const rawBrand = (p.marca || '').trim();
     const displayBrand = rawBrand || 'Sin marca';
+    const rawCategoryKey = normalizeAttributeKey(p.category);
+    const rawColorKey = normalizeAttributeKey(p.color);
 
-    if (applyBrandFilter && filters.brand !== 'ALL') {
-      if (filters.brand === NO_BRAND_TOKEN) {
-        if (rawBrand !== '') continue;
-      } else if (rawBrand.toLowerCase() !== filters.brand.trim().toLowerCase()) {
-        continue;
+    if (applyInventoryAttrFilters) {
+      if (filters.category !== 'ALL') {
+        if (filters.category === NO_CATEGORY_TOKEN) {
+          if (rawCategoryKey !== '') continue;
+        } else if (rawCategoryKey !== targetCategoryKey) {
+          continue;
+        }
+      }
+
+      if (filters.brand !== 'ALL') {
+        if (filters.brand === NO_BRAND_TOKEN) {
+          if (rawBrand !== '') continue;
+        } else if (rawBrand.toLowerCase() !== filters.brand.trim().toLowerCase()) {
+          continue;
+        }
+      }
+
+      if (filters.color !== 'ALL') {
+        if (filters.color === NO_COLOR_TOKEN) {
+          if (rawColorKey !== '') continue;
+        } else if (rawColorKey !== targetColorKey) {
+          continue;
+        }
       }
     }
 
@@ -529,7 +637,9 @@ export function buildReportData(params: {
     generatedAtLabel,
     todayIso,
     branchScopeLabel,
+    categoryScopeLabel,
     brandScopeLabel,
+    colorScopeLabel,
     dateRangeLabel,
     layawayStatusScopeLabel,
     inventoryRows,
@@ -609,7 +719,13 @@ function buildInventorySheet(
 
   const metaRows: (string | number)[][] = [
     [`${companyName} — Reporte de Productos en Tienda (Inventario)`],
-    [`Sucursal: ${data.branchScopeLabel}`, `Marca: ${data.brandScopeLabel}`, `Generado: ${data.generatedAtLabel}`],
+    [
+      `Sucursal: ${data.branchScopeLabel}`,
+      `Categoría: ${data.categoryScopeLabel}`,
+      `Marca: ${data.brandScopeLabel}`,
+      `Color: ${data.colorScopeLabel}`,
+      `Generado: ${data.generatedAtLabel}`,
+    ],
     [],
     header,
   ];
@@ -659,7 +775,13 @@ function buildBrandSummarySheet(data: GeneratedReportData, companyName: string):
   const header = ['Marca', 'SKUs en Catálogo', 'Unidades en Stock', 'Valoración Total'];
   const metaRows: (string | number)[][] = [
     [`${companyName} — Resumen de Existencias por Marca`],
-    [`Sucursal: ${data.branchScopeLabel}`, `Marca: ${data.brandScopeLabel}`, `Generado: ${data.generatedAtLabel}`],
+    [
+      `Sucursal: ${data.branchScopeLabel}`,
+      `Categoría: ${data.categoryScopeLabel}`,
+      `Marca: ${data.brandScopeLabel}`,
+      `Color: ${data.colorScopeLabel}`,
+      `Generado: ${data.generatedAtLabel}`,
+    ],
     [],
     header,
   ];
