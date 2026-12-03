@@ -10,6 +10,7 @@ import type {
   LayawayPayment,
   Product,
   Sale,
+  SaleReturn,
   UserProfile,
 } from '../../types/boutique';
 import type {
@@ -32,6 +33,7 @@ type Topic =
   | 'users'
   | 'products'
   | 'sales'
+  | 'sale_returns'
   | 'cash_registers'
   | 'layaways'
   | 'layaway_payments'
@@ -517,6 +519,42 @@ const salesService: ISalesService = {
     emitTopic('sales');
     emitTopic('products');
     emitTopic('audit_logs');
+  },
+
+  subscribeSaleReturns({ branchId, saleId, limitCount = 250 }, onData, onError) {
+    const params = new URLSearchParams({ limit: String(limitCount) });
+    if (branchId) params.set('branchId', branchId);
+    if (saleId) params.set('saleId', saleId);
+    return createPollingSubscription(
+      ['sale_returns'],
+      async () => {
+        const list = await apiRequest<SaleReturn[]>(`/sale-returns?${params.toString()}`);
+        return list.sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+      },
+      onData,
+      onError
+    );
+  },
+
+  async createSaleReturn(input, actor) {
+    const created = await apiRequest<SaleReturn>(
+      `/sales/${encodeURIComponent(input.sale.id)}/returns`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          refundMethod: input.refundMethod,
+          reason: input.reason,
+          items: input.items,
+          totalRefund: input.totalRefund,
+          actor,
+        }),
+      }
+    );
+    emitTopic('sale_returns');
+    emitTopic('sales');
+    emitTopic('products');
+    emitTopic('audit_logs');
+    return { ...created, issuedLocallyAt: new Date() };
   },
 
   subscribeCashShifts(branchId, onData, onError) {

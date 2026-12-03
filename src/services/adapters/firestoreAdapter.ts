@@ -22,6 +22,7 @@ import {
   formatConsecutiveFolio,
   formatCurrency,
   formatLayawayFolio,
+  formatSaleReturnFolio,
   generateId,
   getBranchFolioPrefix,
   hashPin,
@@ -48,6 +49,8 @@ import {
   type Product,
   type Sale,
   type SaleItem,
+  type SaleReturn,
+  type SaleReturnItem,
   type StockMap,
   type UserProfile,
 } from '../../types/boutique';
@@ -1054,6 +1057,58 @@ const salesService: ISalesService = {
           });
         }
 
+        const totalNum = Math.max(0, Number(Number(input.total || 0).toFixed(2)));
+        let cashAmount = 0;
+        let cardAmount = 0;
+        let transferAmount = 0;
+        let finalCashReceived = totalNum;
+        let finalChangeGiven = 0;
+        let finalCardRef = '';
+        let finalTransferRef = '';
+
+        if (input.paymentMethod === 'Efectivo') {
+          cashAmount = totalNum;
+          finalCashReceived = Number(Number(input.cashReceived || 0).toFixed(2));
+          if (finalCashReceived + 0.001 < totalNum) {
+            throw new Error('El efectivo recibido es menor al total a cobrar.');
+          }
+          finalChangeGiven = Number(Math.max(0, finalCashReceived - totalNum).toFixed(2));
+        } else if (input.paymentMethod === 'Tarjeta') {
+          cardAmount = totalNum;
+          finalCardRef = truncateStr(input.cardReference || '', FIELD_LIMITS.CARD_REF_MAX);
+        } else if (input.paymentMethod === 'Transferencia') {
+          transferAmount = totalNum;
+          finalTransferRef = truncateStr(input.transferReference || '', FIELD_LIMITS.CARD_REF_MAX);
+        } else {
+          const rawCard = Math.max(0, Number(Number(input.cardAmount || 0).toFixed(2)));
+          const rawTransfer = Math.max(0, Number(Number(input.transferAmount || 0).toFixed(2)));
+          const rawCash = Math.max(0, Number(Number(input.cashAmount || 0).toFixed(2)));
+          if (rawCard + rawTransfer - 0.001 > totalNum) {
+            throw new Error(
+              'La suma de tarjeta y transferencia no puede exceder el total de la venta.'
+            );
+          }
+          if (rawCash + rawCard + rawTransfer + 0.001 < totalNum) {
+            throw new Error(
+              'La suma de los métodos de pago mixtos debe cubrir el total de la venta.'
+            );
+          }
+          cardAmount = rawCard;
+          transferAmount = rawTransfer;
+          cashAmount = Number(Math.max(0, totalNum - rawCard - rawTransfer).toFixed(2));
+          const cashHanded = Number(Number(input.cashReceived || 0).toFixed(2));
+          finalCashReceived =
+            cashAmount > 0 ? Math.max(cashAmount, cashHanded > 0 ? cashHanded : rawCash) : 0;
+          finalChangeGiven =
+            cashAmount > 0 ? Number(Math.max(0, finalCashReceived - cashAmount).toFixed(2)) : 0;
+          finalCardRef =
+            cardAmount > 0 ? truncateStr(input.cardReference || '', FIELD_LIMITS.CARD_REF_MAX) : '';
+          finalTransferRef =
+            transferAmount > 0
+              ? truncateStr(input.transferReference || '', FIELD_LIMITS.CARD_REF_MAX)
+              : '';
+        }
+
         const salePayload: Omit<Sale, 'id' | 'createdAt'> & {
           createdAt: ReturnType<typeof serverTimestamp>;
         } = {
@@ -1068,12 +1123,15 @@ const salesService: ISalesService = {
           discountType: input.discountType,
           discountValue: input.discountValue,
           discountAmount: input.discountAmount,
-          total: input.total,
+          total: totalNum,
           paymentMethod: input.paymentMethod,
-          cashReceived: input.cashReceived,
-          changeGiven: input.changeGiven,
-          cardReference: input.cardReference,
-          transferReference: input.transferReference,
+          cashAmount,
+          cardAmount,
+          transferAmount,
+          cashReceived: finalCashReceived,
+          changeGiven: finalChangeGiven,
+          cardReference: finalCardRef,
+          transferReference: finalTransferRef,
           status: 'completada',
           ...(input.customer
             ? {
@@ -1090,7 +1148,10 @@ const salesService: ISalesService = {
         tx.set(saleRef, salePayload);
 
         const totalUnits = validatedItems.reduce((sum, it) => sum + it.quantity, 0);
-        const refDetail = input.cardReference || input.transferReference;
+        const refDetail =
+          input.paymentMethod === 'Mixto'
+            ? `Efec: ${formatCurrency(cashAmount)}, Tarj: ${formatCurrency(cardAmount)}, Transf: ${formatCurrency(transferAmount)}`
+            : finalCardRef || finalTransferRef;
         tx.set(
           logRef,
           buildFirestoreAuditDoc({
@@ -1100,7 +1161,7 @@ const salesService: ISalesService = {
             branchId: input.branchId,
             branchName: input.branchName,
             actionType: 'VENTA_REALIZADA',
-            description: `Ticket folio ${assignedFolio} emitido por ${formatCurrency(input.total)} (${totalUnits} u., pago: ${input.paymentMethod}${refDetail ? `, ref: ${refDetail}` : ''}${input.customer ? `, cliente: ${input.customer.nombreCompleto}` : ''}) en ${input.branchName}.`,
+            description: `Ticket folio ${assignedFolio} emitido por ${formatCurrency(totalNum)} (${totalUnits} u., pago: ${input.paymentMethod}${refDetail ? `, ${refDetail}` : ''}${input.customer ? `, cliente: ${input.customer.nombreCompleto}` : ''}) en ${input.branchName}.`,
           })
         );
 
@@ -1118,7 +1179,12 @@ const salesService: ISalesService = {
       return createdSaleData;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('Stock insuficiente') || msg.includes('ya no existe')) {
+      if (
+        msg.includes('Stock insuficiente') ||
+        msg.includes('ya no existe') ||
+        msg.includes('pago') ||
+        msg.includes('efectivo')
+      ) {
         throw err;
       }
       handleFirestoreError(err, OperationType.WRITE, `sales/${saleId}`);
@@ -1149,6 +1215,11 @@ const salesService: ISalesService = {
         const currentSale = saleSnap.data() as Sale;
         if (currentSale.status === 'cancelada') {
           throw new Error('Esta venta ya fue cancelada previamente.');
+        }
+        if (currentSale.status === 'devuelta' || currentSale.status === 'devuelta_parcial') {
+          throw new Error(
+            'No se puede cancelar una venta que ya tiene devoluciones registradas.'
+          );
         }
 
         for (let i = 0; i < uniqueProductIds.length; i++) {
@@ -1193,10 +1264,297 @@ const salesService: ISalesService = {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('ya fue cancelada') || msg.includes('ya no existe')) {
+      if (
+        msg.includes('ya fue cancelada') ||
+        msg.includes('ya no existe') ||
+        msg.includes('devoluciones')
+      ) {
         throw err;
       }
       handleFirestoreError(err, OperationType.UPDATE, `sales/${sale.id}`);
+    }
+  },
+
+  subscribeSaleReturns({ branchId, saleId, limitCount = 250 }, onData, onError) {
+    const returnsRef = collection(db, 'sale_returns');
+    const q = saleId
+      ? query(returnsRef, where('saleId', '==', saleId), limit(limitCount))
+      : branchId
+        ? query(returnsRef, where('branchId', '==', branchId), limit(limitCount))
+        : query(returnsRef, orderBy('createdAt', 'desc'), limit(limitCount));
+
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<SaleReturn, 'id'>) }))
+          .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+        onData(list);
+      },
+      (error) => {
+        if (onError) {
+          onError(error);
+          return;
+        }
+        handleFirestoreError(error, OperationType.LIST, 'sale_returns');
+      }
+    );
+  },
+
+  async createSaleReturn(input, actor) {
+    const cleanReason = truncateStr(input.reason, FIELD_LIMITS.RETURN_REASON_MAX);
+    if (!cleanReason) {
+      throw new Error('El motivo de la devolución es obligatorio.');
+    }
+
+    const returnId = generateId('dev');
+    const returnRef = doc(db, 'sale_returns', returnId);
+    const saleRef = doc(db, 'sales', input.sale.id);
+    const counterId = `return_${input.sale.branchId}`;
+    const counterRef = doc(db, 'counters', counterId);
+    const logRef = doc(db, 'audit_logs', generateId('log'));
+
+    let createdReturnData: (SaleReturn & { issuedLocallyAt?: Date }) | null = null;
+
+    try {
+      const priorSnap = await getDocs(
+        query(collection(db, 'sale_returns'), where('saleId', '==', input.sale.id), limit(200))
+      );
+      const priorReturns = priorSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SaleReturn, 'id'>),
+      }));
+
+      await runTransaction(db, async (tx) => {
+        const uniqueProductIds = Array.from(
+          new Set(input.items.map((it) => it.productId).filter(Boolean))
+        );
+        const prodRefs = uniqueProductIds.map((pid) => doc(db, 'products', pid));
+        const [saleSnap, counterSnap, ...prodSnaps] = await Promise.all([
+          tx.get(saleRef),
+          tx.get(counterRef),
+          ...prodRefs.map((r) => tx.get(r)),
+        ]);
+
+        if (!saleSnap.exists()) {
+          throw new Error('La venta seleccionada ya no existe.');
+        }
+        const currentSale = saleSnap.data() as Sale;
+        if (currentSale.status === 'cancelada') {
+          throw new Error('No se puede devolver una venta cancelada.');
+        }
+        if (currentSale.status === 'devuelta') {
+          throw new Error('Esta venta ya fue devuelta en su totalidad.');
+        }
+
+        const returnedByIndex = new Map<number, number>();
+        for (let i = 0; i < currentSale.items.length; i++) {
+          returnedByIndex.set(i, 0);
+        }
+        for (const prior of priorReturns) {
+          for (const ri of prior.items || []) {
+            let idx = -1;
+            if (
+              typeof ri.itemIndex === 'number' &&
+              ri.itemIndex >= 0 &&
+              ri.itemIndex < currentSale.items.length
+            ) {
+              idx = ri.itemIndex;
+            } else {
+              idx = currentSale.items.findIndex((si) => si.productId === ri.productId);
+            }
+            if (idx >= 0) {
+              returnedByIndex.set(idx, (returnedByIndex.get(idx) || 0) + (Number(ri.quantity) || 0));
+            }
+          }
+        }
+
+        const discountRatio =
+          Number(currentSale.discountAmount || 0) > 0 && Number(currentSale.subtotal || 0) > 0
+            ? Number(currentSale.total || 0) / Number(currentSale.subtotal || 0)
+            : 1;
+
+        const requestedByIndex = new Map<number, number>();
+        for (const reqItem of input.items) {
+          const qty = Math.floor(Number(reqItem.quantity) || 0);
+          if (qty <= 0) continue;
+          const idx =
+            typeof reqItem.itemIndex === 'number' &&
+            reqItem.itemIndex >= 0 &&
+            reqItem.itemIndex < currentSale.items.length
+              ? reqItem.itemIndex
+              : currentSale.items.findIndex((si) => si.productId === reqItem.productId);
+          if (idx < 0) {
+            throw new Error('Uno de los artículos seleccionados no pertenece a la venta.');
+          }
+          requestedByIndex.set(idx, (requestedByIndex.get(idx) || 0) + qty);
+        }
+
+        if (requestedByIndex.size === 0) {
+          throw new Error('Debes indicar al menos 1 unidad para devolver.');
+        }
+
+        const validatedItems: SaleReturnItem[] = [];
+        const restoreByProduct = new Map<string, number>();
+        let rawRefundSum = 0;
+
+        for (const [idx, qty] of requestedByIndex.entries()) {
+          const si = currentSale.items[idx];
+          const maxReturnable = Math.max(0, si.quantity - (returnedByIndex.get(idx) || 0));
+          if (qty > maxReturnable) {
+            throw new Error(
+              `Cantidad inválida para "${si.name}": solo quedan ${maxReturnable} unidad(es) disponibles para devolución.`
+            );
+          }
+
+          const effectiveUnitPrice = Number((si.unitPrice * discountRatio).toFixed(2));
+          const lineTotal = Number((effectiveUnitPrice * qty).toFixed(2));
+          rawRefundSum += lineTotal;
+
+          validatedItems.push({
+            itemIndex: idx,
+            productId: si.productId,
+            sku: si.sku,
+            name: si.name,
+            size: si.size,
+            color: si.color,
+            unitPrice: effectiveUnitPrice,
+            quantity: qty,
+            lineTotal,
+          });
+
+          if (si.productId) {
+            restoreByProduct.set(si.productId, (restoreByProduct.get(si.productId) || 0) + qty);
+          }
+        }
+
+        let allReturned = true;
+        for (let i = 0; i < currentSale.items.length; i++) {
+          const nextReturned = (returnedByIndex.get(i) || 0) + (requestedByIndex.get(i) || 0);
+          if (nextReturned < currentSale.items[i].quantity) {
+            allReturned = false;
+            break;
+          }
+        }
+
+        const alreadyRefunded = priorReturns.reduce(
+          (sum, r) => sum + (Number(r.totalRefund) || 0),
+          0
+        );
+        const maxRemainingRefund = Number(
+          Math.max(0, Number(currentSale.total || 0) - alreadyRefunded).toFixed(2)
+        );
+        const totalRefund = allReturned
+          ? maxRemainingRefund
+          : Math.min(maxRemainingRefund, Number(rawRefundSum.toFixed(2)));
+
+        if (totalRefund <= 0) {
+          throw new Error('El importe a reembolsar debe ser mayor a $0.00.');
+        }
+
+        const currentSeq = counterSnap.exists()
+          ? Number(counterSnap.data()?.lastSequence) || 0
+          : 0;
+        const nextSequence = currentSeq + 1;
+        const assignedFolio = formatSaleReturnFolio(currentSale.branchId, nextSequence);
+
+        if (counterSnap.exists()) {
+          tx.update(counterRef, {
+            branchId: counterId,
+            lastSequence: nextSequence,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(counterRef, {
+            branchId: counterId,
+            lastSequence: 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        for (let i = 0; i < uniqueProductIds.length; i++) {
+          const pid = uniqueProductIds[i];
+          const pSnap = prodSnaps[i];
+          const qtyToRestore = restoreByProduct.get(pid) || 0;
+          if (!pSnap.exists() || qtyToRestore <= 0) continue;
+          const pData = pSnap.data() as Product;
+          const currentQty = pData.stock?.[currentSale.branchId] ?? 0;
+          tx.update(prodRefs[i], {
+            stock: {
+              ...pData.stock,
+              [currentSale.branchId]: currentQty + qtyToRestore,
+            },
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const nextStatus = allReturned ? 'devuelta' : 'devuelta_parcial';
+        tx.update(saleRef, {
+          status: nextStatus,
+          updatedAt: serverTimestamp(),
+        });
+
+        const returnPayload: Omit<SaleReturn, 'id' | 'createdAt'> & {
+          id: string;
+          createdAt: ReturnType<typeof serverTimestamp>;
+        } = {
+          id: returnId,
+          folio: assignedFolio,
+          saleId: input.sale.id,
+          saleFolio: currentSale.folio,
+          branchId: currentSale.branchId,
+          branchName: truncateStr(currentSale.branchName, FIELD_LIMITS.BRANCH_NAME_MAX),
+          processedByUid: actor.id,
+          processedByName: truncateStr(actor.nombreCompleto, FIELD_LIMITS.DISPLAY_NAME_MAX),
+          processedByUsuario: truncateStr(actor.usuario, FIELD_LIMITS.USERNAME_MAX),
+          refundMethod: input.refundMethod,
+          totalRefund,
+          reason: cleanReason,
+          items: validatedItems,
+          createdAt: serverTimestamp(),
+        };
+
+        tx.set(returnRef, returnPayload);
+
+        const totalUnits = validatedItems.reduce((sum, it) => sum + it.quantity, 0);
+        tx.set(
+          logRef,
+          buildFirestoreAuditDoc({
+            userUid: actor.id,
+            userName: actor.nombreCompleto,
+            userUsuario: actor.usuario,
+            branchId: currentSale.branchId,
+            branchName: currentSale.branchName,
+            actionType: 'DEVOLUCION_VENTA',
+            description: `Devolución ${assignedFolio} sobre ticket ${currentSale.folio} por ${formatCurrency(totalRefund)} (${totalUnits} u. reintegradas a ${currentSale.branchName}, reembolso: ${input.refundMethod}). Motivo: ${cleanReason}`,
+          })
+        );
+
+        createdReturnData = {
+          ...returnPayload,
+          createdAt: undefined,
+          issuedLocallyAt: new Date(),
+        };
+      });
+
+      if (!createdReturnData) {
+        throw new Error('No se pudo registrar la devolución.');
+      }
+      return createdReturnData;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (
+        msg.includes('no existe') ||
+        msg.includes('cancelada') ||
+        msg.includes('totalidad') ||
+        msg.includes('Cantidad inválida') ||
+        msg.includes('reembolsar') ||
+        msg.includes('indicar') ||
+        msg.includes('pertenece')
+      ) {
+        throw err;
+      }
+      handleFirestoreError(err, OperationType.WRITE, `sale_returns/${returnId}`);
     }
   },
 
@@ -1302,6 +1660,11 @@ const salesService: ISalesService = {
         layawayCard: summary.layawayCard,
         layawayTransfer: summary.layawayTransfer,
         layawayTotal: summary.layawayTotal,
+        returnsCount: summary.returnsCount,
+        returnsCash: summary.returnsCash,
+        returnsCard: summary.returnsCard,
+        returnsTransfer: summary.returnsTransfer,
+        returnsTotal: summary.returnsTotal,
         expectedCashTotal: summary.expectedCashTotal,
         totalCard: summary.totalCard,
         totalTransfer: summary.totalTransfer,

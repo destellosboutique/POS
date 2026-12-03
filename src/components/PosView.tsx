@@ -4,11 +4,14 @@ import {
   Ban,
   Banknote,
   Barcode,
+  CheckCircle2,
   CreditCard,
+  Layers,
   Minus,
   Plus,
   Printer,
   Receipt,
+  RotateCcw,
   Search,
   ShoppingBag,
   Trash2,
@@ -21,6 +24,8 @@ import {
   formatCurrency,
   formatDateInputValue,
   formatDateTime,
+  getSalePaymentBreakdown,
+  getSaleStatusLabel,
   toMillis,
   truncateStr,
 } from '../lib/utils';
@@ -35,12 +40,18 @@ import {
   type DiscountType,
   type PaymentMethod,
   type Product,
+  type RefundMethod,
   type Sale,
+  type SaleReturn,
 } from '../types/boutique';
 import { CashRegisterTab } from './CashRegisterTab';
 import { CustomerQuickModal } from './CustomerQuickModal';
 import { DatePickerInput, getLocalIsoDate } from './DatePickerInput';
 import { ThermalTicketModal } from './ThermalTicketModal';
+
+function round2(value: number): number {
+  return Number((Number.isFinite(value) ? value : 0).toFixed(2));
+}
 
 interface PosViewProps {
   products: Product[];
@@ -63,7 +74,7 @@ export function PosView({
   const { profile, branches, branchIds, operatingScope, getBranchName } = useAuth();
   const { hardware } = useHardware();
 
-  const [posTab, setPosTab] = useState<'register' | 'history' | 'closing'>('register');
+  const [posTab, setPosTab] = useState<'register' | 'returns' | 'history' | 'closing'>('register');
   const [selectedBranch, setSelectedBranch] = useState<BranchId>(
     operatingScope !== 'general'
       ? operatingScope
@@ -77,6 +88,10 @@ export function PosView({
   const [discountInput, setDiscountInput] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Efectivo');
   const [cashReceivedInput, setCashReceivedInput] = useState('');
+  const [mixedCashInput, setMixedCashInput] = useState('');
+  const [mixedCashReceivedInput, setMixedCashReceivedInput] = useState('');
+  const [mixedCardInput, setMixedCardInput] = useState('');
+  const [mixedTransferInput, setMixedTransferInput] = useState('');
   const [cardReference, setCardReference] = useState('');
   const [transferReference, setTransferReference] = useState('');
   const [processingSale, setProcessingSale] = useState(false);
@@ -97,11 +112,28 @@ export function PosView({
 
   const [recentSales, setRecentSales] = useState<Sale[]>([]);
   const [loadingSales, setLoadingSales] = useState(true);
+  const [saleReturns, setSaleReturns] = useState<SaleReturn[]>([]);
+  const [loadingReturns, setLoadingReturns] = useState(true);
   const [historyFolioSearch, setHistoryFolioSearch] = useState('');
   const [historyDateFilter, setHistoryDateFilter] = useState('');
   const [cancelSaleTarget, setCancelSaleTarget] = useState<Sale | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [cancellingSale, setCancellingSale] = useState(false);
+
+  // Returns tab state
+  const [returnFolioSearch, setReturnFolioSearch] = useState('');
+  const [selectedReturnSaleId, setSelectedReturnSaleId] = useState('');
+  const [returnQuantities, setReturnQuantities] = useState<Record<string, number>>({});
+  const [returnRefundMethod, setReturnRefundMethod] = useState<RefundMethod>('Efectivo');
+  const [returnReason, setReturnReason] = useState('');
+  const [submittingReturn, setSubmittingReturn] = useState(false);
+  const [returnFeedback, setReturnFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [completedReturn, setCompletedReturn] = useState<
+    (SaleReturn & { issuedLocallyAt?: Date }) | null
+  >(null);
 
   const barcodeRef = useRef<HTMLInputElement>(null);
 
@@ -155,6 +187,27 @@ export function PosView({
       },
       (error) => {
         setLoadingSales(false);
+        console.error(error);
+      }
+    );
+
+    return () => unsub();
+  }, [profile?.id, profile?.sucursalAsignada, isAdmin]);
+
+  // Subscribe to sale_returns in real time
+  useEffect(() => {
+    if (!profile) return;
+    setLoadingReturns(true);
+
+    const unsub = salesService.subscribeSaleReturns(
+      isAdmin ? { limitCount: 250 } : { branchId: profile.sucursalAsignada, limitCount: 250 },
+      (list) => {
+        const sorted = [...list].sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+        setSaleReturns(sorted);
+        setLoadingReturns(false);
+      },
+      (error) => {
+        setLoadingReturns(false);
         console.error(error);
       }
     );
@@ -235,6 +288,175 @@ export function PosView({
       )
       .slice(0, 8);
   }, [customers, customerSearch]);
+
+  const returnsBySaleId = useMemo(() => {
+    const map = new Map<string, SaleReturn[]>();
+    for (const ret of saleReturns) {
+      const existing = map.get(ret.saleId) || [];
+      existing.push(ret);
+      map.set(ret.saleId, existing);
+    }
+    return map;
+  }, [saleReturns]);
+
+  const scopedReturns = useMemo(() => {
+    return saleReturns.filter((ret) => {
+      if (isAdmin && operatingScope !== 'general' && ret.branchId !== operatingScope) {
+        return false;
+      }
+      if (!isAdmin && ret.branchId !== activeBranch) return false;
+      return true;
+    });
+  }, [saleReturns, isAdmin, operatingScope, activeBranch]);
+
+  const candidateReturnSales = useMemo(() => {
+    const q = returnFolioSearch.trim().toLowerCase();
+    return recentSales
+      .filter((sale) => {
+        if (isAdmin && operatingScope !== 'general' && sale.branchId !== operatingScope) {
+          return false;
+        }
+        if (!isAdmin && sale.branchId !== activeBranch) return false;
+        if (q) {
+          const matchFolio = sale.folio.toLowerCase().includes(q);
+          const matchCustomer = (sale.customerName || '').toLowerCase().includes(q);
+          const matchSeller = sale.sellerName.toLowerCase().includes(q);
+          return matchFolio || matchCustomer || matchSeller;
+        }
+        return sale.status === 'completada' || sale.status === 'devuelta_parcial';
+      })
+      .slice(0, 25);
+  }, [recentSales, returnFolioSearch, isAdmin, operatingScope, activeBranch]);
+
+  const selectedReturnSale = useMemo(
+    () => recentSales.find((s) => s.id === selectedReturnSaleId) || null,
+    [recentSales, selectedReturnSaleId]
+  );
+
+  const returnSaleBreakdown = useMemo(() => {
+    if (!selectedReturnSale) {
+      return {
+        priorReturns: [] as SaleReturn[],
+        alreadyRefundedTotal: 0,
+        maxRemainingRefund: 0,
+        discountRatio: 1,
+        rows: [] as Array<{
+          key: string;
+          itemIndex: number;
+          saleItemId?: number | string;
+          productId: string;
+          sku: string;
+          name: string;
+          size: string;
+          color: string;
+          unitPrice: number;
+          purchasedQty: number;
+          alreadyReturnedQty: number;
+          remainingQty: number;
+        }>,
+      };
+    }
+
+    const priorReturns = returnsBySaleId.get(selectedReturnSale.id) || [];
+    const returnedByIndex = new Map<number, number>();
+    let alreadyRefundedTotal = 0;
+
+    for (const ret of priorReturns) {
+      alreadyRefundedTotal = round2(alreadyRefundedTotal + (Number(ret.totalRefund) || 0));
+      for (const retItem of ret.items) {
+        let matchedIdx = -1;
+        if (retItem.saleItemId !== undefined && retItem.saleItemId !== null) {
+          matchedIdx = selectedReturnSale.items.findIndex(
+            (si) => si.id !== undefined && String(si.id) === String(retItem.saleItemId)
+          );
+        }
+        if (
+          matchedIdx < 0 &&
+          typeof retItem.itemIndex === 'number' &&
+          retItem.itemIndex >= 0 &&
+          retItem.itemIndex < selectedReturnSale.items.length
+        ) {
+          matchedIdx = retItem.itemIndex;
+        }
+        if (matchedIdx < 0) {
+          matchedIdx = selectedReturnSale.items.findIndex(
+            (si) => si.productId === retItem.productId
+          );
+        }
+        if (matchedIdx >= 0) {
+          returnedByIndex.set(
+            matchedIdx,
+            (returnedByIndex.get(matchedIdx) || 0) + (Number(retItem.quantity) || 0)
+          );
+        }
+      }
+    }
+
+    const rows = selectedReturnSale.items.map((item, idx) => {
+      const key = String(item.id ?? `${item.productId}_${idx}`);
+      const alreadyReturnedQty = Math.min(item.quantity, returnedByIndex.get(idx) || 0);
+      const remainingQty = Math.max(0, item.quantity - alreadyReturnedQty);
+      return {
+        key,
+        itemIndex: idx,
+        saleItemId: item.id,
+        productId: item.productId,
+        sku: item.sku,
+        name: item.name,
+        size: item.size,
+        color: item.color,
+        unitPrice: Number(item.unitPrice) || 0,
+        purchasedQty: Number(item.quantity) || 0,
+        alreadyReturnedQty,
+        remainingQty,
+      };
+    });
+
+    const discountRatio =
+      selectedReturnSale.discountAmount > 0 && selectedReturnSale.subtotal > 0
+        ? selectedReturnSale.total / selectedReturnSale.subtotal
+        : 1;
+    const maxRemainingRefund = Math.max(0, round2(selectedReturnSale.total - alreadyRefundedTotal));
+
+    return {
+      priorReturns,
+      alreadyRefundedTotal,
+      maxRemainingRefund,
+      discountRatio,
+      rows,
+    };
+  }, [selectedReturnSale, returnsBySaleId]);
+
+  const returnRefundSummary = useMemo(() => {
+    let selectedUnits = 0;
+    let rawSum = 0;
+    let allRemainingSelected =
+      returnSaleBreakdown.rows.some((r) => r.remainingQty > 0);
+
+    for (const row of returnSaleBreakdown.rows) {
+      const qty = Math.max(0, Math.min(row.remainingQty, Math.floor(returnQuantities[row.key] || 0)));
+      if (qty !== row.remainingQty) {
+        allRemainingSelected = false;
+      }
+      if (qty > 0) {
+        selectedUnits += qty;
+        rawSum += round2(qty * row.unitPrice * returnSaleBreakdown.discountRatio);
+      }
+    }
+
+    const previewTotalRefund =
+      selectedUnits === 0
+        ? 0
+        : allRemainingSelected
+          ? returnSaleBreakdown.maxRemainingRefund
+          : Math.min(returnSaleBreakdown.maxRemainingRefund, round2(rawSum));
+
+    return {
+      selectedUnits,
+      allRemainingSelected,
+      previewTotalRefund,
+    };
+  }, [returnSaleBreakdown, returnQuantities]);
 
   if (!profile) return null;
 
@@ -331,6 +553,7 @@ export function PosView({
       hardware.globalScannerEnabled &&
       posTab === 'register' &&
       !completedSale &&
+      !completedReturn &&
       !showQuickCustomerModal &&
       !cancelSaleTarget &&
       !scannedDetailProduct &&
@@ -370,13 +593,43 @@ export function PosView({
     );
   };
 
-  const total = Math.max(0, Number((subtotal - discountAmount).toFixed(2)));
-  const cashReceived = Math.max(0, Number(cashReceivedInput) || 0);
+  const total = Math.max(0, round2(subtotal - discountAmount));
+  const cashReceived = Math.max(0, round2(Number(cashReceivedInput) || 0));
   const changeGiven =
-    paymentMethod === 'Efectivo' ? Math.max(0, Number((cashReceived - total).toFixed(2))) : 0;
+    paymentMethod === 'Efectivo' ? Math.max(0, round2(cashReceived - total)) : 0;
+
+  // Mixed payment calculations
+  const mixedCashEntered = Math.max(0, round2(Number(mixedCashInput) || 0));
+  const mixedCardEntered = Math.max(0, round2(Number(mixedCardInput) || 0));
+  const mixedTransferEntered = Math.max(0, round2(Number(mixedTransferInput) || 0));
+  const mixedElectronicTotal = round2(mixedCardEntered + mixedTransferEntered);
+  const mixedTotalEntered = round2(mixedCashEntered + mixedElectronicTotal);
+  const mixedElectronicExceeds = mixedElectronicTotal > total + 0.009;
+  const mixedRequiredCash = Math.max(0, round2(total - mixedElectronicTotal));
+  const mixedRemainingToCover = Math.max(0, round2(total - mixedTotalEntered));
+  const mixedHasExplicitHanded = mixedCashReceivedInput.trim() !== '';
+  const mixedEffectiveCashReceived =
+    mixedRequiredCash === 0
+      ? 0
+      : mixedHasExplicitHanded
+        ? Math.max(0, round2(Number(mixedCashReceivedInput) || 0))
+        : mixedCashEntered;
+  const mixedCashInsufficient =
+    mixedRequiredCash > 0 && mixedEffectiveCashReceived + 0.009 < mixedRequiredCash;
+  const mixedChangeGiven =
+    mixedRequiredCash > 0
+      ? Math.max(0, round2(mixedEffectiveCashReceived - mixedRequiredCash))
+      : 0;
 
   const canCheckout =
-    cart.length > 0 && (paymentMethod !== 'Efectivo' || cashReceived >= total);
+    cart.length > 0 &&
+    (paymentMethod === 'Efectivo'
+      ? cashReceived >= total
+      : paymentMethod === 'Mixto'
+        ? !mixedElectronicExceeds &&
+          mixedTotalEntered + 0.009 >= total &&
+          !mixedCashInsufficient
+        : true);
 
   const executeSaleTransaction = async () => {
     if (cart.length === 0) return;
@@ -384,18 +637,73 @@ export function PosView({
       showScanFeedback('error', 'El efectivo recibido es menor al total a cobrar.');
       return;
     }
+    if (paymentMethod === 'Mixto') {
+      if (mixedElectronicExceeds) {
+        showScanFeedback(
+          'error',
+          'La suma de Tarjeta + Transferencia no puede exceder el total de la venta.'
+        );
+        return;
+      }
+      if (mixedTotalEntered + 0.009 < total) {
+        showScanFeedback(
+          'error',
+          `Faltan ${formatCurrency(mixedRemainingToCover)} para cubrir el total de la venta.`
+        );
+        return;
+      }
+      if (mixedCashInsufficient) {
+        showScanFeedback(
+          'error',
+          'El efectivo físico entregado no cubre la parte asignada a efectivo.'
+        );
+        return;
+      }
+    }
 
     setProcessingSale(true);
     const branchName = getBranchName(activeBranch);
     const cleanCardRef =
-      paymentMethod === 'Tarjeta' ? truncateStr(cardReference, FIELD_LIMITS.CARD_REF_MAX) : '';
+      paymentMethod === 'Tarjeta' || (paymentMethod === 'Mixto' && mixedCardEntered > 0)
+        ? truncateStr(cardReference, FIELD_LIMITS.CARD_REF_MAX)
+        : '';
     const cleanTransferRef =
-      paymentMethod === 'Transferencia'
+      paymentMethod === 'Transferencia' ||
+      (paymentMethod === 'Mixto' && mixedTransferEntered > 0)
         ? truncateStr(transferReference, FIELD_LIMITS.CARD_REF_MAX)
         : '';
+
+    const finalCashAmount =
+      paymentMethod === 'Efectivo'
+        ? total
+        : paymentMethod === 'Mixto'
+          ? mixedRequiredCash
+          : 0;
+    const finalCardAmount =
+      paymentMethod === 'Tarjeta'
+        ? total
+        : paymentMethod === 'Mixto'
+          ? mixedCardEntered
+          : 0;
+    const finalTransferAmount =
+      paymentMethod === 'Transferencia'
+        ? total
+        : paymentMethod === 'Mixto'
+          ? mixedTransferEntered
+          : 0;
+
     const finalCashReceived =
-      paymentMethod === 'Efectivo' ? Number(cashReceived.toFixed(2)) : total;
-    const finalChangeGiven = paymentMethod === 'Efectivo' ? changeGiven : 0;
+      paymentMethod === 'Efectivo'
+        ? cashReceived
+        : paymentMethod === 'Mixto'
+          ? mixedEffectiveCashReceived
+          : total;
+    const finalChangeGiven =
+      paymentMethod === 'Efectivo'
+        ? changeGiven
+        : paymentMethod === 'Mixto'
+          ? mixedChangeGiven
+          : 0;
 
     try {
       const createdSaleData = await salesService.createSale(
@@ -407,12 +715,15 @@ export function PosView({
             productName: line.product.name,
             quantity: line.quantity,
           })),
-          subtotal: Number(subtotal.toFixed(2)),
+          subtotal: round2(subtotal),
           discountType,
-          discountValue: Number(discountVal.toFixed(2)),
+          discountValue: round2(discountVal),
           discountAmount,
           total,
           paymentMethod,
+          cashAmount: finalCashAmount,
+          cardAmount: finalCardAmount,
+          transferAmount: finalTransferAmount,
           cashReceived: finalCashReceived,
           changeGiven: finalChangeGiven,
           cardReference: cleanCardRef,
@@ -439,6 +750,10 @@ export function PosView({
       setDiscountType('none');
       setDiscountInput('');
       setCashReceivedInput('');
+      setMixedCashInput('');
+      setMixedCashReceivedInput('');
+      setMixedCardInput('');
+      setMixedTransferInput('');
       setCardReference('');
       setTransferReference('');
       setSelectedCustomerId('');
@@ -453,6 +768,116 @@ export function PosView({
       );
     } finally {
       setProcessingSale(false);
+    }
+  };
+
+  const selectSaleForReturn = (sale: Sale) => {
+    setSelectedReturnSaleId(sale.id);
+    setReturnQuantities({});
+    setReturnReason('');
+    setReturnFeedback(null);
+    setReturnRefundMethod(sale.paymentMethod === 'Mixto' ? 'Efectivo' : sale.paymentMethod);
+  };
+
+  const updateReturnQty = (key: string, maxQty: number, nextQtyRaw: number) => {
+    const clean = Math.max(0, Math.min(maxQty, Math.floor(Number.isFinite(nextQtyRaw) ? nextQtyRaw : 0)));
+    setReturnQuantities((prev) => ({
+      ...prev,
+      [key]: clean,
+    }));
+  };
+
+  const fillAllRemainingReturns = () => {
+    const next: Record<string, number> = {};
+    for (const row of returnSaleBreakdown.rows) {
+      if (row.remainingQty > 0) next[row.key] = row.remainingQty;
+    }
+    setReturnQuantities(next);
+  };
+
+  const executeSaleReturnTransaction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedReturnSale) return;
+    if (selectedReturnSale.status === 'cancelada' || selectedReturnSale.status === 'devuelta') {
+      setReturnFeedback({
+        type: 'error',
+        text: 'Esta venta no admite devoluciones adicionales.',
+      });
+      return;
+    }
+
+    const itemsToReturn = returnSaleBreakdown.rows
+      .map((row) => ({
+        row,
+        qty: Math.max(0, Math.min(row.remainingQty, Math.floor(returnQuantities[row.key] || 0))),
+      }))
+      .filter((entry) => entry.qty > 0);
+
+    if (itemsToReturn.length === 0) {
+      setReturnFeedback({
+        type: 'error',
+        text: 'Selecciona al menos una prenda con cantidad mayor a cero para devolver.',
+      });
+      return;
+    }
+
+    const cleanReason = truncateStr(returnReason, FIELD_LIMITS.RETURN_REASON_MAX);
+    if (!cleanReason) {
+      setReturnFeedback({
+        type: 'error',
+        text: 'Indica el motivo de la devolución.',
+      });
+      return;
+    }
+
+    setSubmittingReturn(true);
+    setReturnFeedback(null);
+
+    try {
+      const createdReturn = await salesService.createSaleReturn(
+        {
+          sale: selectedReturnSale,
+          items: itemsToReturn.map(({ row, qty }) => {
+            const effectiveUnitPrice = round2(row.unitPrice * returnSaleBreakdown.discountRatio);
+            return {
+              saleItemId: row.saleItemId,
+              itemIndex: row.itemIndex,
+              productId: row.productId,
+              sku: row.sku,
+              name: row.name,
+              size: row.size,
+              color: row.color,
+              unitPrice: effectiveUnitPrice,
+              quantity: qty,
+              lineTotal: round2(effectiveUnitPrice * qty),
+            };
+          }),
+          refundMethod: returnRefundMethod,
+          reason: cleanReason,
+          totalRefund: returnRefundSummary.previewTotalRefund,
+        },
+        {
+          id: profile.id,
+          nombreCompleto: profile.nombreCompleto,
+          usuario: profile.usuario,
+          sucursalAsignada: profile.sucursalAsignada,
+        }
+      );
+
+      setReturnQuantities({});
+      setReturnReason('');
+      setCompletedReturn(createdReturn);
+      setReturnFeedback({
+        type: 'success',
+        text: `Devolución ${createdReturn.folio} procesada por ${formatCurrency(createdReturn.totalRefund)}. Stock reintegrado en ${selectedReturnSale.branchName}.`,
+      });
+    } catch (err) {
+      setReturnFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo procesar la devolución.',
+      });
+    } finally {
+      setSubmittingReturn(false);
     }
   };
 
@@ -504,7 +929,7 @@ export function PosView({
       {/* Header & Branch Selector (hidden on print when any ticket/closure print modal is open) */}
       <div
         className={`flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 ${
-          completedSale || isPrintingClosure ? 'no-print' : ''
+          completedSale || completedReturn || isPrintingClosure ? 'no-print' : ''
         }`}
       >
         <div>
@@ -512,7 +937,7 @@ export function PosView({
             Punto de Venta
           </h1>
           <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
-            Cobro en caja, tickets y corte por turno · Sucursal activa:{' '}
+            Cobro en caja, devoluciones, tickets y corte por turno · Sucursal activa:{' '}
             <span className="font-medium text-stone-900 dark:text-zinc-200">
               {getBranchName(activeBranch)}
             </span>
@@ -559,6 +984,17 @@ export function PosView({
             </button>
             <button
               type="button"
+              onClick={() => setPosTab('returns')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                posTab === 'returns'
+                  ? 'bg-white dark:bg-zinc-800 text-stone-900 dark:text-zinc-100 shadow-xs'
+                  : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              Devoluciones
+            </button>
+            <button
+              type="button"
               onClick={() => setPosTab('history')}
               className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 posTab === 'history'
@@ -590,8 +1026,487 @@ export function PosView({
           onPrintingChange={setIsPrintingClosure}
         />
       ) : (
-        <div className={completedSale ? 'space-y-6 no-print' : 'space-y-6'}>
-          {posTab === 'history' ? (
+        <div className={completedSale || completedReturn ? 'space-y-6 no-print' : 'space-y-6'}>
+          {posTab === 'returns' ? (
+            <div className="space-y-6">
+              {returnFeedback && (
+                <div
+                  className={`rounded-lg border px-4 py-3 text-xs flex items-center gap-2 ${
+                    returnFeedback.type === 'success'
+                      ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                      : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{returnFeedback.text}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                {/* Left: Folio Search & Returnable Sales List */}
+                <div className="lg:col-span-5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
+                  <div className="p-4 border-b border-stone-200 dark:border-zinc-800 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-sm font-semibold text-stone-900 dark:text-zinc-100 flex items-center gap-2">
+                        <RotateCcw className="w-4 h-4 text-amber-700 dark:text-amber-400" />
+                        <span>Buscar Ticket de Venta</span>
+                      </h2>
+                      <span className="text-[11px] font-mono-tabular text-stone-500 dark:text-zinc-400">
+                        {candidateReturnSales.length} disp.
+                      </span>
+                    </div>
+
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-stone-400 dark:text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={returnFolioSearch}
+                        onChange={(e) => setReturnFolioSearch(e.target.value)}
+                        placeholder="Buscar por folio (ej. SUC1-00001) o cliente..."
+                        className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-9 pr-9 py-2 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 placeholder:text-stone-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                      />
+                      {returnFolioSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setReturnFolioSearch('')}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-stone-400 hover:text-stone-700 dark:text-zinc-500 dark:hover:text-zinc-200 cursor-pointer"
+                          aria-label="Limpiar búsqueda de folio"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {loadingSales ? (
+                    <div className="p-4 space-y-2.5">
+                      {[1, 2, 3].map((i) => (
+                        <div
+                          key={i}
+                          className="h-14 rounded-lg bg-stone-100 dark:bg-zinc-800 animate-pulse"
+                        />
+                      ))}
+                    </div>
+                  ) : candidateReturnSales.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-stone-500 dark:text-zinc-400">
+                      {returnFolioSearch.trim()
+                        ? `No se encontraron ventas para "${returnFolioSearch.trim()}".`
+                        : 'No hay ventas elegibles para devolución en este momento.'}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-stone-100 dark:divide-zinc-800/80 max-h-[540px] overflow-y-auto">
+                      {candidateReturnSales.map((sale) => {
+                        const isSelected = sale.id === selectedReturnSaleId;
+                        const statusLabel = getSaleStatusLabel(sale.status);
+                        const blocked =
+                          sale.status === 'cancelada' || sale.status === 'devuelta';
+                        return (
+                          <button
+                            key={sale.id}
+                            type="button"
+                            onClick={() => selectSaleForReturn(sale)}
+                            className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-amber-50/80 dark:bg-amber-950/30 border-l-2 border-amber-700 dark:border-amber-400'
+                                : 'hover:bg-stone-50 dark:hover:bg-zinc-800/40'
+                            } ${blocked ? 'opacity-70' : ''}`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono-tabular text-xs font-semibold text-stone-900 dark:text-zinc-100">
+                                {sale.folio}
+                              </span>
+                              <span className="font-mono-tabular text-xs font-bold text-stone-900 dark:text-zinc-100">
+                                {formatCurrency(sale.total)}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-zinc-400">
+                              <span className="truncate">
+                                {sale.branchName} · {sale.customerName || 'Público general'}
+                              </span>
+                              <span
+                                className={`font-medium shrink-0 ${
+                                  sale.status === 'cancelada'
+                                    ? 'text-red-600 dark:text-red-400'
+                                    : sale.status === 'devuelta_parcial'
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : sale.status === 'devuelta'
+                                        ? 'text-stone-500 dark:text-zinc-400'
+                                        : 'text-emerald-700 dark:text-emerald-400'
+                                }`}
+                              >
+                                {statusLabel}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[10.5px] font-mono-tabular text-stone-400 dark:text-zinc-500">
+                              {formatDateTime(sale.createdAt)} · {sale.items.length} art.
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Right: Selected Sale Return Processor */}
+                <div className="lg:col-span-7 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5">
+                  {!selectedReturnSale ? (
+                    <div className="py-16 text-center space-y-2">
+                      <div className="mx-auto w-11 h-11 rounded-xl bg-stone-100 dark:bg-zinc-800 flex items-center justify-center text-amber-700 dark:text-amber-400">
+                        <RotateCcw className="w-5 h-5" />
+                      </div>
+                      <h3 className="text-sm font-semibold text-stone-900 dark:text-zinc-100">
+                        Selecciona un ticket para procesar una devolución
+                      </h3>
+                      <p className="text-xs text-stone-500 dark:text-zinc-400 max-w-md mx-auto">
+                        Busca por folio en la columna izquierda para devolver prendas parciales o totales, calcular el reembolso automáticamente y reintegrar existencias en sucursal.
+                      </p>
+                    </div>
+                  ) : (
+                    <form onSubmit={executeSaleReturnTransaction} className="space-y-5">
+                      {/* Sale Summary Header */}
+                      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 border-b border-stone-200 dark:border-zinc-800 pb-4">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-base font-semibold font-mono-tabular text-stone-900 dark:text-zinc-100">
+                              {selectedReturnSale.folio}
+                            </h3>
+                            <span
+                              className={`text-xs font-medium px-2 py-0.5 rounded-md border ${
+                                selectedReturnSale.status === 'cancelada'
+                                  ? 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-400'
+                                  : selectedReturnSale.status === 'devuelta_parcial'
+                                    ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                                    : selectedReturnSale.status === 'devuelta'
+                                      ? 'border-stone-300 dark:border-zinc-700 bg-stone-100 dark:bg-zinc-800 text-stone-700 dark:text-zinc-300'
+                                      : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400'
+                              }`}
+                            >
+                              {getSaleStatusLabel(selectedReturnSale.status)}
+                            </span>
+                          </div>
+                          <p className="text-xs text-stone-500 dark:text-zinc-400 mt-1">
+                            {selectedReturnSale.branchName} · Atendió {selectedReturnSale.sellerName} ·{' '}
+                            {formatDateTime(selectedReturnSale.createdAt)}
+                          </p>
+                          {selectedReturnSale.customerName && (
+                            <p className="text-xs text-stone-600 dark:text-zinc-300 mt-0.5">
+                              Cliente: <span className="font-medium">{selectedReturnSale.customerName}</span>
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="text-left sm:text-right font-mono-tabular">
+                          <div className="text-[11px] text-stone-500 dark:text-zinc-400">
+                            Total ticket / Disponible por reembolsar
+                          </div>
+                          <div className="text-sm font-bold text-stone-900 dark:text-zinc-100">
+                            {formatCurrency(selectedReturnSale.total)} ·{' '}
+                            <span className="text-amber-700 dark:text-amber-400">
+                              {formatCurrency(returnSaleBreakdown.maxRemainingRefund)}
+                            </span>
+                          </div>
+                          {returnSaleBreakdown.alreadyRefundedTotal > 0 && (
+                            <div className="text-[11px] text-stone-500 dark:text-zinc-400">
+                              Ya reembolsado: {formatCurrency(returnSaleBreakdown.alreadyRefundedTotal)}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {selectedReturnSale.status === 'cancelada' ||
+                      selectedReturnSale.status === 'devuelta' ? (
+                        <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/80 dark:bg-red-950/30 p-4 text-xs text-red-800 dark:text-red-300">
+                          {selectedReturnSale.status === 'cancelada'
+                            ? 'Este ticket fue cancelado y su stock ya fue reintegrado en su totalidad.'
+                            : 'Todas las prendas de este ticket ya fueron devueltas anteriormente.'}
+                        </div>
+                      ) : (
+                        <>
+                          {/* Items table */}
+                          <div className="space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-stone-700 dark:text-zinc-300">
+                                Selecciona unidades a devolver (reingreso a {selectedReturnSale.branchName})
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={fillAllRemainingReturns}
+                                  className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer whitespace-nowrap"
+                                >
+                                  Devolver todo disponible
+                                </button>
+                                <span className="text-stone-300 dark:text-zinc-700">|</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setReturnQuantities({})}
+                                  className="text-xs text-stone-500 hover:text-stone-900 dark:text-zinc-400 dark:hover:text-zinc-200 cursor-pointer whitespace-nowrap"
+                                >
+                                  Limpiar
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="overflow-x-auto rounded-lg border border-stone-200 dark:border-zinc-800">
+                              <table className="w-full text-left border-collapse text-xs">
+                                <thead>
+                                  <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-stone-500 dark:text-zinc-400">
+                                    <th className="py-2.5 px-3">Prenda</th>
+                                    <th className="py-2.5 px-3 text-right whitespace-nowrap">P.U.</th>
+                                    <th className="py-2.5 px-3 text-center whitespace-nowrap">Compr.</th>
+                                    <th className="py-2.5 px-3 text-center whitespace-nowrap">Dev. prev.</th>
+                                    <th className="py-2.5 px-3 text-center whitespace-nowrap">Disp.</th>
+                                    <th className="py-2.5 px-3 text-center whitespace-nowrap">A devolver</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80">
+                                  {returnSaleBreakdown.rows.map((row) => {
+                                    const currentQty = Math.max(
+                                      0,
+                                      Math.min(row.remainingQty, returnQuantities[row.key] || 0)
+                                    );
+                                    return (
+                                      <tr key={row.key}>
+                                        <td className="py-2.5 px-3">
+                                          <div className="font-medium text-stone-900 dark:text-zinc-100">
+                                            {row.name}
+                                          </div>
+                                          <div className="text-[11px] font-mono-tabular text-stone-500 dark:text-zinc-400">
+                                            {row.sku} · {row.size} · {row.color}
+                                          </div>
+                                        </td>
+                                        <td className="py-2.5 px-3 text-right font-mono-tabular whitespace-nowrap">
+                                          {formatCurrency(row.unitPrice)}
+                                        </td>
+                                        <td className="py-2.5 px-3 text-center font-mono-tabular">
+                                          {row.purchasedQty}
+                                        </td>
+                                        <td className="py-2.5 px-3 text-center font-mono-tabular text-stone-500 dark:text-zinc-400">
+                                          {row.alreadyReturnedQty}
+                                        </td>
+                                        <td className="py-2.5 px-3 text-center font-mono-tabular font-semibold">
+                                          {row.remainingQty}
+                                        </td>
+                                        <td className="py-2.5 px-3">
+                                          {row.remainingQty === 0 ? (
+                                            <div className="text-center text-[11px] text-stone-400 dark:text-zinc-500">
+                                              Agotado
+                                            </div>
+                                          ) : (
+                                            <div className="flex items-center justify-center gap-1">
+                                              <button
+                                                type="button"
+                                                disabled={currentQty <= 0}
+                                                onClick={() =>
+                                                  updateReturnQty(row.key, row.remainingQty, currentQty - 1)
+                                                }
+                                                className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
+                                                aria-label="Restar unidad a devolver"
+                                              >
+                                                <Minus className="w-3 h-3" />
+                                              </button>
+                                              <input
+                                                type="number"
+                                                min={0}
+                                                max={row.remainingQty}
+                                                value={currentQty}
+                                                onChange={(e) =>
+                                                  updateReturnQty(
+                                                    row.key,
+                                                    row.remainingQty,
+                                                    Number(e.target.value)
+                                                  )
+                                                }
+                                                className="w-11 text-center rounded border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 py-1 font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100"
+                                              />
+                                              <button
+                                                type="button"
+                                                disabled={currentQty >= row.remainingQty}
+                                                onClick={() =>
+                                                  updateReturnQty(row.key, row.remainingQty, currentQty + 1)
+                                                }
+                                                className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
+                                                aria-label="Sumar unidad a devolver"
+                                              >
+                                                <Plus className="w-3 h-3" />
+                                              </button>
+                                            </div>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+
+                          {/* Refund Method & Reason */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <div className="space-y-1.5">
+                              <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300">
+                                Método de reembolso *
+                              </label>
+                              <div className="grid grid-cols-3 gap-1.5">
+                                {(['Efectivo', 'Tarjeta', 'Transferencia'] as RefundMethod[]).map(
+                                  (method) => (
+                                    <button
+                                      key={method}
+                                      type="button"
+                                      onClick={() => setReturnRefundMethod(method)}
+                                      className={`py-2 px-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                                        returnRefundMethod === method
+                                          ? 'border-stone-900 bg-stone-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                                          : 'border-stone-300 dark:border-zinc-700 text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800'
+                                      }`}
+                                    >
+                                      {method === 'Transferencia' ? 'Transfer.' : method}
+                                    </button>
+                                  )
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 px-4 py-2.5 flex flex-col justify-center">
+                              <span className="text-[11px] text-amber-800 dark:text-amber-300 font-medium">
+                                Total a reembolsar ({returnRefundSummary.selectedUnits} unidad(es))
+                              </span>
+                              <span className="font-mono-tabular text-xl font-bold text-stone-900 dark:text-zinc-100">
+                                {formatCurrency(returnRefundSummary.previewTotalRefund)}
+                              </span>
+                              {selectedReturnSale.discountAmount > 0 && (
+                                <span className="text-[10.5px] text-stone-500 dark:text-zinc-400">
+                                  Ajustado proporcionalmente al descuento aplicado en el ticket.
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="sale-return-reason"
+                              className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
+                            >
+                              Motivo de la devolución *
+                            </label>
+                            <textarea
+                              id="sale-return-reason"
+                              rows={2}
+                              required
+                              maxLength={FIELD_LIMITS.RETURN_REASON_MAX}
+                              value={returnReason}
+                              onChange={(e) => setReturnReason(e.target.value)}
+                              placeholder="Ej. Cambio de talla, prenda con detalle de costura, decisión de cliente..."
+                              className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                            />
+                          </div>
+
+                          <div className="flex justify-end">
+                            <button
+                              type="submit"
+                              disabled={
+                                submittingReturn ||
+                                returnRefundSummary.selectedUnits === 0 ||
+                                !returnReason.trim()
+                              }
+                              className="px-5 py-2.5 rounded-lg bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-sm font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                            >
+                              {submittingReturn
+                                ? 'Procesando devolución...'
+                                : 'Confirmar Devolución y Reintegrar Stock'}
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </form>
+                  )}
+                </div>
+              </div>
+
+              {/* Recent Sale Returns Table */}
+              <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-stone-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-stone-900 dark:text-zinc-100">
+                    Devoluciones registradas ({scopedReturns.length})
+                  </h3>
+                </div>
+                {loadingReturns ? (
+                  <div className="p-5 space-y-2.5">
+                    {[1, 2].map((i) => (
+                      <div
+                        key={i}
+                        className="h-10 rounded-md bg-stone-100 dark:bg-zinc-800 animate-pulse"
+                      />
+                    ))}
+                  </div>
+                ) : scopedReturns.length === 0 ? (
+                  <div className="px-6 py-10 text-center text-xs text-stone-500 dark:text-zinc-400">
+                    Aún no se han registrado devoluciones en el alcance actual.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-stone-500 dark:text-zinc-400">
+                          <th className="py-2.5 px-4 whitespace-nowrap">Folio Dev.</th>
+                          <th className="py-2.5 px-4 whitespace-nowrap">Ticket Origen</th>
+                          <th className="py-2.5 px-4 whitespace-nowrap">Fecha</th>
+                          <th className="py-2.5 px-4 whitespace-nowrap">Sucursal</th>
+                          <th className="py-2.5 px-4">Motivo / Prendas</th>
+                          <th className="py-2.5 px-4 whitespace-nowrap">Reembolso</th>
+                          <th className="py-2.5 px-4 text-right whitespace-nowrap">Monto</th>
+                          <th className="py-2.5 px-4 text-right whitespace-nowrap">Comprobante</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80">
+                        {scopedReturns.slice(0, 40).map((ret) => (
+                          <tr key={ret.id} className="hover:bg-stone-50/80 dark:hover:bg-zinc-800/40">
+                            <td className="py-2.5 px-4 font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100 whitespace-nowrap">
+                              {ret.folio}
+                            </td>
+                            <td className="py-2.5 px-4 font-mono-tabular text-stone-700 dark:text-zinc-300 whitespace-nowrap">
+                              {ret.saleFolio}
+                            </td>
+                            <td className="py-2.5 px-4 font-mono-tabular text-stone-600 dark:text-zinc-400 whitespace-nowrap">
+                              {formatDateTime(ret.createdAt)}
+                            </td>
+                            <td className="py-2.5 px-4 text-stone-700 dark:text-zinc-300 whitespace-nowrap">
+                              {ret.branchName}
+                            </td>
+                            <td className="py-2.5 px-4 max-w-xs">
+                              <div className="text-stone-900 dark:text-zinc-100 truncate">
+                                {ret.reason}
+                              </div>
+                              <div className="text-[11px] text-stone-500 dark:text-zinc-400">
+                                {ret.items.reduce((s, it) => s + it.quantity, 0)} unidad(es) · Procesó{' '}
+                                {ret.processedByName}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-4 whitespace-nowrap text-stone-700 dark:text-zinc-300">
+                              {ret.refundMethod}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono-tabular font-semibold text-red-700 dark:text-red-400 whitespace-nowrap">
+                              -{formatCurrency(ret.totalRefund)}
+                            </td>
+                            <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => setCompletedReturn(ret)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-stone-200 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                                <span>Reimprimir</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : posTab === 'history' ? (
           <div className="space-y-4">
             {/* Folio & Date Search Controls */}
             <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
@@ -712,6 +1627,15 @@ export function PosView({
                     <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80 text-sm">
                       {filteredSales.map((sale) => {
                         const isCancelled = sale.status === 'cancelada';
+                        const isReturned = sale.status === 'devuelta';
+                        const isPartialReturn = sale.status === 'devuelta_parcial';
+                        const canReturn = !isCancelled && !isReturned;
+                        const split = getSalePaymentBreakdown(sale);
+                        const mixSummaryParts: string[] = [];
+                        if (split.cash > 0) mixSummaryParts.push(`Ef ${formatCurrency(split.cash)}`);
+                        if (split.card > 0) mixSummaryParts.push(`Tj ${formatCurrency(split.card)}`);
+                        if (split.transfer > 0) mixSummaryParts.push(`Tr ${formatCurrency(split.transfer)}`);
+
                         return (
                           <tr
                             key={sale.id}
@@ -727,10 +1651,14 @@ export function PosView({
                                 className={`text-[11px] font-medium mt-0.5 ${
                                   isCancelled
                                     ? 'text-red-600 dark:text-red-400'
-                                    : 'text-emerald-700 dark:text-emerald-400'
+                                    : isPartialReturn
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : isReturned
+                                        ? 'text-stone-500 dark:text-zinc-400'
+                                        : 'text-emerald-700 dark:text-emerald-400'
                                 }`}
                               >
-                                {isCancelled ? 'Cancelada' : 'Completada'}
+                                {getSaleStatusLabel(sale.status)}
                               </div>
                             </td>
                             <td className="py-3 px-4 font-mono-tabular text-xs text-stone-600 dark:text-zinc-400 whitespace-nowrap">
@@ -752,9 +1680,22 @@ export function PosView({
                               )}
                             </td>
                             <td className="py-3 px-4 text-stone-700 dark:text-zinc-300 whitespace-nowrap">
-                              {sale.paymentMethod}
-                              {sale.cardReference ? ` (${sale.cardReference})` : ''}
-                              {sale.transferReference ? ` (${sale.transferReference})` : ''}
+                              <div>
+                                {sale.paymentMethod === 'Mixto'
+                                  ? 'Pago Mixto'
+                                  : sale.paymentMethod}
+                                {sale.paymentMethod !== 'Mixto' && sale.cardReference
+                                  ? ` (${sale.cardReference})`
+                                  : ''}
+                                {sale.paymentMethod !== 'Mixto' && sale.transferReference
+                                  ? ` (${sale.transferReference})`
+                                  : ''}
+                              </div>
+                              {sale.paymentMethod === 'Mixto' && mixSummaryParts.length > 0 && (
+                                <div className="text-[11px] font-mono-tabular text-stone-500 dark:text-zinc-400">
+                                  {mixSummaryParts.join(' · ')}
+                                </div>
+                              )}
                             </td>
                             <td
                               className={`py-3 px-4 text-right font-mono-tabular font-semibold whitespace-nowrap ${
@@ -775,7 +1716,20 @@ export function PosView({
                                   <Printer className="w-3.5 h-3.5" />
                                   <span>Reimprimir</span>
                                 </button>
-                                {isAdmin && !isCancelled && (
+                                {canReturn && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      selectSaleForReturn(sale);
+                                      setPosTab('returns');
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-amber-200 dark:border-amber-900/70 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Devolver</span>
+                                  </button>
+                                )}
+                                {isAdmin && sale.status === 'completada' && (
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -1253,11 +2207,11 @@ export function PosView({
                 <label className="block text-xs font-medium text-stone-600 dark:text-zinc-400">
                   Método de pago
                 </label>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <button
                     type="button"
                     onClick={() => setPaymentMethod('Efectivo')}
-                    className={`flex flex-col sm:flex-row items-center justify-center gap-1.5 py-2.5 px-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                    className={`flex flex-col items-center justify-center gap-1 py-2 px-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                       paymentMethod === 'Efectivo'
                         ? 'border-stone-900 bg-stone-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
                         : 'border-stone-300 dark:border-zinc-700 text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800'
@@ -1269,7 +2223,7 @@ export function PosView({
                   <button
                     type="button"
                     onClick={() => setPaymentMethod('Tarjeta')}
-                    className={`flex flex-col sm:flex-row items-center justify-center gap-1.5 py-2.5 px-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                    className={`flex flex-col items-center justify-center gap-1 py-2 px-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                       paymentMethod === 'Tarjeta'
                         ? 'border-stone-900 bg-stone-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
                         : 'border-stone-300 dark:border-zinc-700 text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800'
@@ -1281,7 +2235,7 @@ export function PosView({
                   <button
                     type="button"
                     onClick={() => setPaymentMethod('Transferencia')}
-                    className={`flex flex-col sm:flex-row items-center justify-center gap-1.5 py-2.5 px-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                    className={`flex flex-col items-center justify-center gap-1 py-2 px-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                       paymentMethod === 'Transferencia'
                         ? 'border-stone-900 bg-stone-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
                         : 'border-stone-300 dark:border-zinc-700 text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800'
@@ -1289,6 +2243,18 @@ export function PosView({
                   >
                     <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
                     <span>Transfer.</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMethod('Mixto')}
+                    className={`flex flex-col items-center justify-center gap-1 py-2 px-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                      paymentMethod === 'Mixto'
+                        ? 'border-stone-900 bg-stone-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                        : 'border-stone-300 dark:border-zinc-700 text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5 shrink-0" />
+                    <span>Mixto</span>
                   </button>
                 </div>
 
@@ -1337,7 +2303,7 @@ export function PosView({
                       className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
                     />
                   </div>
-                ) : (
+                ) : paymentMethod === 'Transferencia' ? (
                   <div className="space-y-2">
                     <label className="block text-xs font-medium text-stone-600 dark:text-zinc-400">
                       Clave de rastreo / Referencia bancaria (opcional)
@@ -1350,6 +2316,156 @@ export function PosView({
                       placeholder="Ej. SPEI-20261117-9941"
                       className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
                     />
+                  </div>
+                ) : (
+                  <div className="space-y-3 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
+                    {/* Efectivo */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="mixed-cash-amount"
+                          className="text-xs font-medium text-stone-700 dark:text-zinc-300"
+                        >
+                          Efectivo (parte del pago)
+                        </label>
+                        {total > 0 && !mixedElectronicExceeds && (
+                          <button
+                            type="button"
+                            onClick={() => setMixedCashInput(String(mixedRequiredCash))}
+                            className="text-[11px] font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                          >
+                            Completar ({formatCurrency(mixedRequiredCash)})
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        id="mixed-cash-amount"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={mixedCashInput}
+                        onChange={(e) => setMixedCashInput(e.target.value)}
+                        placeholder="0.00"
+                        className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                      />
+                    </div>
+
+                    {mixedRequiredCash > 0 && (
+                      <div className="grid grid-cols-2 gap-2 items-end">
+                        <div>
+                          <label
+                            htmlFor="mixed-cash-received"
+                            className="block text-[11px] text-stone-600 dark:text-zinc-400 mb-1"
+                          >
+                            Efectivo entregado
+                          </label>
+                          <input
+                            id="mixed-cash-received"
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            value={mixedCashReceivedInput}
+                            onChange={(e) => setMixedCashReceivedInput(e.target.value)}
+                            placeholder={mixedRequiredCash.toFixed(2)}
+                            className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                          />
+                        </div>
+                        <div className="rounded-lg bg-white dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 px-2.5 py-1.5 flex items-center justify-between text-xs">
+                          <span className="text-stone-500 dark:text-zinc-400">Cambio</span>
+                          <span className="font-mono-tabular font-bold text-stone-900 dark:text-zinc-100">
+                            {formatCurrency(mixedChangeGiven)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Tarjeta */}
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="mixed-card-amount"
+                        className="block text-xs font-medium text-stone-700 dark:text-zinc-300"
+                      >
+                        Tarjeta
+                      </label>
+                      <input
+                        id="mixed-card-amount"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={mixedCardInput}
+                        onChange={(e) => setMixedCardInput(e.target.value)}
+                        placeholder="0.00"
+                        className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                      />
+                      {mixedCardEntered > 0 && (
+                        <input
+                          type="text"
+                          maxLength={FIELD_LIMITS.CARD_REF_MAX}
+                          value={cardReference}
+                          onChange={(e) => setCardReference(e.target.value)}
+                          placeholder="Autorización / terminación (opcional)"
+                          className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                        />
+                      )}
+                    </div>
+
+                    {/* Transferencia */}
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="mixed-transfer-amount"
+                        className="block text-xs font-medium text-stone-700 dark:text-zinc-300"
+                      >
+                        Transferencia
+                      </label>
+                      <input
+                        id="mixed-transfer-amount"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={mixedTransferInput}
+                        onChange={(e) => setMixedTransferInput(e.target.value)}
+                        placeholder="0.00"
+                        className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                      />
+                      {mixedTransferEntered > 0 && (
+                        <input
+                          type="text"
+                          maxLength={FIELD_LIMITS.CARD_REF_MAX}
+                          value={transferReference}
+                          onChange={(e) => setTransferReference(e.target.value)}
+                          placeholder="Clave de rastreo / Ref. bancaria (opcional)"
+                          className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                        />
+                      )}
+                    </div>
+
+                    {/* Mixto Validation Summary */}
+                    <div className="pt-2 border-t border-stone-200 dark:border-zinc-800 space-y-1 text-xs font-mono-tabular">
+                      <div className="flex justify-between">
+                        <span className="text-stone-600 dark:text-zinc-400">Suma combinada:</span>
+                        <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                          {formatCurrency(mixedTotalEntered)} / {formatCurrency(total)}
+                        </span>
+                      </div>
+                      {mixedElectronicExceeds ? (
+                        <p className="text-red-600 dark:text-red-400 font-sans">
+                          Tarjeta + Transferencia supera el total por{' '}
+                          {formatCurrency(round2(mixedElectronicTotal - total))}.
+                        </p>
+                      ) : mixedRemainingToCover > 0 ? (
+                        <p className="text-amber-700 dark:text-amber-400 font-sans">
+                          Faltan {formatCurrency(mixedRemainingToCover)} por asignar.
+                        </p>
+                      ) : mixedCashInsufficient ? (
+                        <p className="text-red-600 dark:text-red-400 font-sans">
+                          El efectivo entregado debe cubrir {formatCurrency(mixedRequiredCash)}.
+                        </p>
+                      ) : total > 0 ? (
+                        <p className="text-emerald-700 dark:text-emerald-400 font-sans">
+                          Importe cubierto correctamente.
+                        </p>
+                      ) : null}
+                    </div>
                   </div>
                 )}
 
@@ -1365,7 +2481,9 @@ export function PosView({
                       ? 'Confirmar Venta con Tarjeta'
                       : paymentMethod === 'Transferencia'
                         ? 'Confirmar Transferencia y Emitir Ticket'
-                        : 'Finalizar Venta y Emitir Ticket'}
+                        : paymentMethod === 'Mixto'
+                          ? 'Confirmar Pago Mixto y Emitir Ticket'
+                          : 'Finalizar Venta y Emitir Ticket'}
                 </button>
               </div>
             </aside>
@@ -1385,6 +2503,15 @@ export function PosView({
               setTimeout(() => barcodeRef.current?.focus(), 0);
             }
           }}
+        />
+      )}
+
+      {/* Thermal Printable Return Receipt Modal */}
+      {completedReturn && (
+        <ThermalTicketModal
+          document={{ type: 'sale_return', saleReturn: completedReturn }}
+          closeLabel="Cerrar"
+          onClose={() => setCompletedReturn(null)}
         />
       )}
 

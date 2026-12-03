@@ -1,4 +1,11 @@
-import type { AppTimestamp, BranchId, UserProfile } from '../types/boutique';
+import {
+  SALE_STATUS_LABELS,
+  type AppTimestamp,
+  type BranchId,
+  type Sale,
+  type SaleStatus,
+  type UserProfile,
+} from '../types/boutique';
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -179,6 +186,45 @@ export function formatCashShiftFolio(branchId: BranchId, date = new Date()): str
   const hh = String(date.getHours()).padStart(2, '0');
   const mm = String(date.getMinutes()).padStart(2, '0');
   return `CAJA-${prefix}-${y}${m}${d}-${hh}${mm}`;
+}
+
+export function formatSaleReturnFolio(branchId: BranchId, sequence: number): string {
+  const prefix = getBranchFolioPrefix(branchId);
+  const padded = String(Math.max(1, Math.floor(sequence))).padStart(5, '0');
+  return `DEV-${prefix}-${padded}`;
+}
+
+function roundCurrency(val: number): number {
+  return Number((Number.isFinite(val) ? val : 0).toFixed(2));
+}
+
+export function getSalePaymentBreakdown(
+  sale: Pick<Sale, 'paymentMethod' | 'total' | 'cashAmount' | 'cardAmount' | 'transferAmount'>
+): { cash: number; card: number; transfer: number } {
+  const hasExplicit =
+    typeof sale.cashAmount === 'number' ||
+    typeof sale.cardAmount === 'number' ||
+    typeof sale.transferAmount === 'number';
+
+  if (hasExplicit) {
+    const cash = Math.max(0, roundCurrency(Number(sale.cashAmount) || 0));
+    const card = Math.max(0, roundCurrency(Number(sale.cardAmount) || 0));
+    const transfer = Math.max(0, roundCurrency(Number(sale.transferAmount) || 0));
+    const sum = roundCurrency(cash + card + transfer);
+    if (sum > 0 || roundCurrency(Number(sale.total) || 0) === 0) {
+      return { cash, card, transfer };
+    }
+  }
+
+  const total = Math.max(0, roundCurrency(Number(sale.total) || 0));
+  if (sale.paymentMethod === 'Efectivo') return { cash: total, card: 0, transfer: 0 };
+  if (sale.paymentMethod === 'Tarjeta') return { cash: 0, card: total, transfer: 0 };
+  if (sale.paymentMethod === 'Transferencia') return { cash: 0, card: 0, transfer: total };
+  return { cash: 0, card: 0, transfer: 0 };
+}
+
+export function getSaleStatusLabel(status?: SaleStatus): string {
+  return SALE_STATUS_LABELS[status || 'completada'] || 'Completada';
 }
 
 export function formatEventDate(dateStr: string | undefined | null): string {

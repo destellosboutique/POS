@@ -205,6 +205,9 @@ CREATE TABLE IF NOT EXISTS sales (
   discount_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   total DECIMAL(12, 2) NOT NULL,
   payment_method VARCHAR(24) NOT NULL,
+  cash_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  card_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  transfer_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   cash_received DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   change_given DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   card_reference VARCHAR(64) NOT NULL DEFAULT '',
@@ -227,10 +230,13 @@ CREATE TABLE IF NOT EXISTS sales (
   CONSTRAINT chk_sales_discount_value CHECK (discount_value >= 0),
   CONSTRAINT chk_sales_discount_amount CHECK (discount_amount >= 0),
   CONSTRAINT chk_sales_total CHECK (total >= 0),
-  CONSTRAINT chk_sales_payment_method CHECK (payment_method IN ('Efectivo', 'Tarjeta', 'Transferencia')),
+  CONSTRAINT chk_sales_payment_method CHECK (payment_method IN ('Efectivo', 'Tarjeta', 'Transferencia', 'Mixto')),
+  CONSTRAINT chk_sales_cash_amount CHECK (cash_amount >= 0),
+  CONSTRAINT chk_sales_card_amount CHECK (card_amount >= 0),
+  CONSTRAINT chk_sales_transfer_amount CHECK (transfer_amount >= 0),
   CONSTRAINT chk_sales_cash_received CHECK (cash_received >= 0),
   CONSTRAINT chk_sales_change_given CHECK (change_given >= 0),
-  CONSTRAINT chk_sales_status CHECK (status IN ('completada', 'cancelada')),
+  CONSTRAINT chk_sales_status CHECK (status IN ('completada', 'cancelada', 'devuelta_parcial', 'devuelta')),
   CONSTRAINT fk_sales_branch FOREIGN KEY (branch_id)
     REFERENCES branches (id) ON UPDATE CASCADE ON DELETE RESTRICT,
   CONSTRAINT fk_sales_seller FOREIGN KEY (seller_uid)
@@ -265,6 +271,68 @@ CREATE TABLE IF NOT EXISTS sale_items (
   CONSTRAINT fk_sale_items_sale FOREIGN KEY (sale_id)
     REFERENCES sales (id) ON UPDATE CASCADE ON DELETE CASCADE,
   CONSTRAINT fk_sale_items_product FOREIGN KEY (product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- 10b. Devoluciones de Ventas (sale_returns)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS sale_returns (
+  id VARCHAR(64) NOT NULL,
+  folio VARCHAR(48) NOT NULL,
+  sale_id VARCHAR(64) NOT NULL,
+  sale_folio VARCHAR(48) NOT NULL,
+  branch_id VARCHAR(64) NOT NULL,
+  branch_name VARCHAR(80) NOT NULL,
+  processed_by_uid VARCHAR(64) NULL,
+  processed_by_name VARCHAR(120) NOT NULL,
+  processed_by_usuario VARCHAR(64) NOT NULL DEFAULT '',
+  refund_method VARCHAR(24) NOT NULL,
+  total_refund DECIMAL(12, 2) NOT NULL,
+  reason VARCHAR(300) NOT NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_sale_returns_folio (folio),
+  INDEX idx_sale_returns_sale_created (sale_id, created_at),
+  INDEX idx_sale_returns_branch_created (branch_id, created_at),
+  CONSTRAINT chk_sale_returns_method CHECK (refund_method IN ('Efectivo', 'Tarjeta', 'Transferencia')),
+  CONSTRAINT chk_sale_returns_total CHECK (total_refund > 0),
+  CONSTRAINT fk_sale_returns_sale FOREIGN KEY (sale_id)
+    REFERENCES sales (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_sale_returns_branch FOREIGN KEY (branch_id)
+    REFERENCES branches (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_sale_returns_user FOREIGN KEY (processed_by_uid)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- 10c. Detalle de Artículos Devueltos (sale_return_items)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS sale_return_items (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  return_id VARCHAR(64) NOT NULL,
+  sale_item_id BIGINT UNSIGNED NULL,
+  item_index INT NOT NULL DEFAULT 0,
+  product_id VARCHAR(64) NULL,
+  sku VARCHAR(64) NOT NULL,
+  name VARCHAR(140) NOT NULL,
+  size VARCHAR(32) NOT NULL DEFAULT 'Única',
+  color VARCHAR(48) NOT NULL DEFAULT '',
+  unit_price DECIMAL(12, 2) NOT NULL,
+  quantity INT NOT NULL,
+  line_total DECIMAL(12, 2) NOT NULL,
+  PRIMARY KEY (id),
+  INDEX idx_sale_return_items_return_id (return_id),
+  INDEX idx_sale_return_items_sale_item_id (sale_item_id),
+  INDEX idx_sale_return_items_product_id (product_id),
+  CONSTRAINT chk_sale_return_items_unit_price CHECK (unit_price >= 0),
+  CONSTRAINT chk_sale_return_items_qty CHECK (quantity > 0),
+  CONSTRAINT chk_sale_return_items_line_total CHECK (line_total >= 0),
+  CONSTRAINT fk_sale_return_items_return FOREIGN KEY (return_id)
+    REFERENCES sale_returns (id) ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT fk_sale_return_items_sale_item FOREIGN KEY (sale_item_id)
+    REFERENCES sale_items (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_sale_return_items_product FOREIGN KEY (product_id)
     REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -418,6 +486,11 @@ CREATE TABLE IF NOT EXISTS cash_closures (
   layaway_card DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   layaway_transfer DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   layaway_total DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  returns_count INT NOT NULL DEFAULT 0,
+  returns_cash DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  returns_card DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  returns_transfer DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  returns_total DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   expected_cash_total DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   total_card DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
   total_transfer DECIMAL(12, 2) NOT NULL DEFAULT 0.00,

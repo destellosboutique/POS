@@ -93,7 +93,7 @@
     },
     "Sale": {
       "title": "Sale",
-      "description": "Comprobante de venta directa con folio consecutivo por sucursal (Efectivo, Tarjeta o Transferencia).",
+      "description": "Comprobante de venta directa con folio consecutivo por sucursal (Efectivo, Tarjeta, Transferencia o Mixto).",
       "type": "object",
       "properties": {
         "folio": { "type": "string", "minLength": 1, "maxLength": 40 },
@@ -108,14 +108,17 @@
         "discountValue": { "type": "number" },
         "discountAmount": { "type": "number" },
         "total": { "type": "number" },
-        "paymentMethod": { "type": "string", "enum": ["Efectivo", "Tarjeta", "Transferencia"] },
+        "paymentMethod": { "type": "string", "enum": ["Efectivo", "Tarjeta", "Transferencia", "Mixto"] },
+        "cashAmount": { "type": "number" },
+        "cardAmount": { "type": "number" },
+        "transferAmount": { "type": "number" },
         "cashReceived": { "type": "number" },
         "changeGiven": { "type": "number" },
         "cardReference": { "type": "string", "maxLength": 64 },
         "transferReference": { "type": "string", "maxLength": 64 },
         "customerId": { "type": "string", "maxLength": 128 },
         "customerName": { "type": "string", "maxLength": 120 },
-        "status": { "type": "string", "enum": ["completada", "cancelada"] },
+        "status": { "type": "string", "enum": ["completada", "cancelada", "devuelta_parcial", "devuelta"] },
         "cancelledAt": { "type": "string", "format": "date-time" },
         "cancelledByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "cancelledByName": { "type": "string", "maxLength": 120 },
@@ -124,6 +127,28 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["folio", "branchId", "branchName", "sellerUid", "sellerName", "sellerUsuario", "items", "subtotal", "discountType", "discountValue", "discountAmount", "total", "paymentMethod", "cashReceived", "changeGiven", "cardReference", "createdAt"]
+    },
+    "SaleReturn": {
+      "title": "SaleReturn",
+      "description": "Comprobante de devolución parcial o total de una venta con reintegro automático de inventario y reembolso registrado.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "folio": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "saleId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "saleFolio": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "branchId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "branchName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "processedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "processedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "processedByUsuario": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "refundMethod": { "type": "string", "enum": ["Efectivo", "Tarjeta", "Transferencia"] },
+        "totalRefund": { "type": "number" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "items": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "folio", "saleId", "saleFolio", "branchId", "branchName", "processedByUid", "processedByName", "processedByUsuario", "refundMethod", "totalRefund", "reason", "items", "createdAt"]
     },
     "Customer": {
       "title": "Customer",
@@ -213,7 +238,12 @@
         "openedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "openedByUsuario": { "type": "string", "minLength": 1, "maxLength": 64 },
         "openedAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "returnsCount": { "type": "integer" },
+        "returnsCash": { "type": "number" },
+        "returnsCard": { "type": "number" },
+        "returnsTransfer": { "type": "number" },
+        "returnsTotal": { "type": "number" }
       },
       "required": ["id", "folio", "branchId", "branchName", "status", "openingFund", "openedByUid", "openedByName", "openedByUsuario", "openedAt", "updatedAt"]
     },
@@ -254,7 +284,8 @@
             "APARTADO_ENTREGADO",
             "APARTADO_CANCELADO",
             "APERTURA_CAJA",
-            "CIERRE_CAJA"
+            "CIERRE_CAJA",
+            "DEVOLUCION_VENTA"
           ]
         },
         "description": { "type": "string", "minLength": 1, "maxLength": 600 },
@@ -282,7 +313,11 @@
     },
     "/sales/{saleId}": {
       "schema": { "$ref": "#/entities/Sale" },
-      "description": "Registro inmutable de ventas directas y tickets con folio consecutivo."
+      "description": "Registro de ventas directas y tickets con folio consecutivo y soporte para pagos mixtos y estatus de devolución."
+    },
+    "/sale_returns/{returnId}": {
+      "schema": { "$ref": "#/entities/SaleReturn" },
+      "description": "Registro inmutable de devoluciones parciales o totales de ventas directas."
     },
     "/customers/{customerId}": {
       "schema": { "$ref": "#/entities/Customer" },

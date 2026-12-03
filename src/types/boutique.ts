@@ -50,7 +50,8 @@ export type ActionType =
   | 'APARTADO_ENTREGADO'
   | 'APARTADO_CANCELADO'
   | 'APERTURA_CAJA'
-  | 'CIERRE_CAJA';
+  | 'CIERRE_CAJA'
+  | 'DEVOLUCION_VENTA';
 
 export const ACTION_TYPE_LABELS: Record<ActionType, string> = {
   INICIO_SESION: 'Inicio de sesión',
@@ -78,6 +79,7 @@ export const ACTION_TYPE_LABELS: Record<ActionType, string> = {
   APARTADO_CANCELADO: 'Cancelación de apartado',
   APERTURA_CAJA: 'Apertura de caja',
   CIERRE_CAJA: 'Cierre / Corte de caja',
+  DEVOLUCION_VENTA: 'Devolución de venta',
 };
 
 export interface UserPermissions {
@@ -221,6 +223,7 @@ export interface Product {
 }
 
 export interface SaleItem {
+  id?: number | string;
   productId: string;
   sku: string;
   name: string;
@@ -232,8 +235,16 @@ export interface SaleItem {
 }
 
 export type DiscountType = 'none' | 'fixed' | 'percent';
-export type PaymentMethod = 'Efectivo' | 'Tarjeta' | 'Transferencia';
-export type SaleStatus = 'completada' | 'cancelada';
+export type RefundMethod = 'Efectivo' | 'Tarjeta' | 'Transferencia';
+export type PaymentMethod = RefundMethod | 'Mixto';
+export type SaleStatus = 'completada' | 'cancelada' | 'devuelta_parcial' | 'devuelta';
+
+export const SALE_STATUS_LABELS: Record<SaleStatus, string> = {
+  completada: 'Completada',
+  cancelada: 'Cancelada',
+  devuelta_parcial: 'Devuelta parcial',
+  devuelta: 'Devuelta',
+};
 
 export interface Sale {
   id: string;
@@ -251,6 +262,9 @@ export interface Sale {
   discountAmount: number;
   total: number;
   paymentMethod: PaymentMethod;
+  cashAmount?: number;
+  cardAmount?: number;
+  transferAmount?: number;
   cashReceived: number;
   changeGiven: number;
   cardReference: string;
@@ -263,6 +277,37 @@ export interface Sale {
   cancelledByName?: string;
   cancellationReason?: string;
   updatedAt?: AppTimestamp;
+  createdAt?: AppTimestamp;
+}
+
+export interface SaleReturnItem {
+  id?: number | string;
+  saleItemId?: number | string;
+  itemIndex?: number;
+  productId: string;
+  sku: string;
+  name: string;
+  size: string;
+  color: string;
+  unitPrice: number;
+  quantity: number;
+  lineTotal: number;
+}
+
+export interface SaleReturn {
+  id: string;
+  folio: string;
+  saleId: string;
+  saleFolio: string;
+  branchId: BranchId;
+  branchName: string;
+  processedByUid: string;
+  processedByName: string;
+  processedByUsuario?: string;
+  refundMethod: RefundMethod;
+  totalRefund: number;
+  reason: string;
+  items: SaleReturnItem[];
   createdAt?: AppTimestamp;
 }
 
@@ -397,6 +442,11 @@ export interface CashRegisterShift {
   layawayCard?: number;
   layawayTransfer?: number;
   layawayTotal?: number;
+  returnsCount?: number;
+  returnsCash?: number;
+  returnsCard?: number;
+  returnsTransfer?: number;
+  returnsTotal?: number;
   expectedCashTotal?: number;
   totalCard?: number;
   totalTransfer?: number;
@@ -463,5 +513,6 @@ export const FIELD_LIMITS = {
   CFDI_MAX: 100,
   LAYAWAY_NOTES_MAX: 400,
   CANCEL_REASON_MAX: 300,
+  RETURN_REASON_MAX: 300,
   OBSERVATIONS_MAX: 500,
 } as const;

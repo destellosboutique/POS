@@ -15,7 +15,9 @@ import type {
   PaymentMethod,
   Product,
   ProductCategory,
+  RefundMethod,
   Sale,
+  SaleReturn,
   StockMap,
   UserPermissions,
   UserProfile,
@@ -243,11 +245,35 @@ export interface CreateSaleInput {
   discountAmount: number;
   total: number;
   paymentMethod: PaymentMethod;
+  cashAmount?: number;
+  cardAmount?: number;
+  transferAmount?: number;
   cashReceived: number;
   changeGiven: number;
   cardReference: string;
   transferReference: string;
   customer?: { id: string; nombreCompleto: string } | null;
+}
+
+export interface CreateSaleReturnItemInput {
+  saleItemId?: number | string;
+  itemIndex: number;
+  productId: string;
+  sku: string;
+  name: string;
+  size: string;
+  color: string;
+  unitPrice: number;
+  quantity: number;
+  lineTotal: number;
+}
+
+export interface CreateSaleReturnInput {
+  sale: Sale;
+  refundMethod: RefundMethod;
+  reason: string;
+  items: CreateSaleReturnItemInput[];
+  totalRefund: number;
 }
 
 export interface CloseCashShiftInput {
@@ -265,6 +291,11 @@ export interface CloseCashShiftInput {
     layawayCard: number;
     layawayTransfer: number;
     layawayTotal: number;
+    returnsCount: number;
+    returnsCash: number;
+    returnsCard: number;
+    returnsTransfer: number;
+    returnsTotal: number;
     expectedCashTotal: number;
     totalCard: number;
     totalTransfer: number;
@@ -289,6 +320,15 @@ export interface ISalesService {
     input: { sale: Sale; reason: string },
     actor: ServiceActor
   ): Promise<void>;
+  subscribeSaleReturns(
+    options: { branchId?: BranchId; saleId?: string; limitCount?: number },
+    onData: (returns: SaleReturn[]) => void,
+    onError?: (err: Error) => void
+  ): Unsubscribe;
+  createSaleReturn(
+    input: CreateSaleReturnInput,
+    actor: ServiceActor
+  ): Promise<SaleReturn & { issuedLocallyAt?: Date }>;
   subscribeCashShifts(
     branchId: BranchId,
     onData: (shifts: CashRegisterShift[]) => void,

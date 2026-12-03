@@ -3,6 +3,8 @@ import {
   formatDateInputValue,
   formatDateTime,
   formatEventDate,
+  getSalePaymentBreakdown,
+  getSaleStatusLabel,
   toMillis,
 } from './utils';
 import type {
@@ -13,7 +15,9 @@ import type {
   LayawayStatus,
   PaymentMethod,
   Product,
+  RefundMethod,
   Sale,
+  SaleStatus,
 } from '../types/boutique';
 
 export type ReportType = 'general' | 'inventory' | 'sales' | 'layaways';
@@ -70,8 +74,11 @@ export interface SalesReportRow {
   itemsSummary: string;
   unitsCount: number;
   paymentMethod: PaymentMethod;
+  cashAmount: number;
+  cardAmount: number;
+  transferAmount: number;
   discountAmount: number;
-  status: 'completada' | 'cancelada';
+  status: SaleStatus;
   statusLabel: string;
   total: number;
 }
@@ -108,7 +115,7 @@ export interface LayawaysReportRow {
 }
 
 export interface PaymentBreakdownRow {
-  method: PaymentMethod;
+  method: RefundMethod;
   count: number;
   total: number;
   percentage: number;
@@ -450,7 +457,8 @@ export function buildReportData(params: {
             .join(', ')
         : '—';
 
-    const status: 'completada' | 'cancelada' = s.status === 'cancelada' ? 'cancelada' : 'completada';
+    const status: SaleStatus = s.status || 'completada';
+    const split = getSalePaymentBreakdown(s);
     salesRows.push({
       id: s.id,
       folio: s.folio,
@@ -464,9 +472,12 @@ export function buildReportData(params: {
       itemsSummary,
       unitsCount,
       paymentMethod: s.paymentMethod,
+      cashAmount: split.cash,
+      cardAmount: split.card,
+      transferAmount: split.transfer,
       discountAmount: Number(s.discountAmount) || 0,
       status,
-      statusLabel: status === 'cancelada' ? 'Cancelada' : 'Completada',
+      statusLabel: getSaleStatusLabel(status),
       total: Number(s.total) || 0,
     });
   }
@@ -542,7 +553,7 @@ export function buildReportData(params: {
     inventoryRows.reduce((s, r) => s + r.valuation, 0).toFixed(2)
   );
 
-  const completedSales = salesRows.filter((r) => r.status === 'completada');
+  const completedSales = salesRows.filter((r) => r.status !== 'cancelada');
   const cancelledSales = salesRows.filter((r) => r.status === 'cancelada');
   const completedSalesRevenue = Number(
     completedSales.reduce((s, r) => s + r.total, 0).toFixed(2)
@@ -556,18 +567,31 @@ export function buildReportData(params: {
     cancelledSales.reduce((s, r) => s + r.total, 0).toFixed(2)
   );
 
-  const paymentMethods: PaymentMethod[] = ['Efectivo', 'Tarjeta', 'Transferencia'];
+  const paymentMethods: RefundMethod[] = ['Efectivo', 'Tarjeta', 'Transferencia'];
   const paymentBreakdown: PaymentBreakdownRow[] = paymentMethods.map((method) => {
-    const matching = completedSales.filter((s) => s.paymentMethod === method);
-    const total = Number(matching.reduce((sum, s) => sum + s.total, 0).toFixed(2));
+    let count = 0;
+    let total = 0;
+    for (const s of completedSales) {
+      const portion =
+        method === 'Efectivo'
+          ? s.cashAmount
+          : method === 'Tarjeta'
+            ? s.cardAmount
+            : s.transferAmount;
+      if (portion > 0) {
+        count += 1;
+        total += portion;
+      }
+    }
+    const roundedTotal = Number(total.toFixed(2));
     const percentage =
       completedSalesRevenue > 0
-        ? Number(((total / completedSalesRevenue) * 100).toFixed(1))
+        ? Number(((roundedTotal / completedSalesRevenue) * 100).toFixed(1))
         : 0;
     return {
       method,
-      count: matching.length,
-      total,
+      count,
+      total: roundedTotal,
       percentage,
     };
   });
@@ -814,6 +838,9 @@ function buildSalesSheet(data: GeneratedReportData, companyName: string): XLSX.W
     'Artículos',
     'Unidades',
     'Método de Pago',
+    'Efectivo',
+    'Tarjeta',
+    'Transferencia',
     'Descuento',
     'Estatus',
     'Total',
@@ -832,13 +859,20 @@ function buildSalesSheet(data: GeneratedReportData, companyName: string): XLSX.W
     row.customerName,
     row.itemsSummary,
     row.unitsCount,
-    row.paymentMethod,
+    row.paymentMethod === 'Mixto' ? 'Pago Mixto' : row.paymentMethod,
+    row.cashAmount,
+    row.cardAmount,
+    row.transferAmount,
     row.discountAmount,
     row.statusLabel,
     row.total,
   ]);
+  const nonCancelled = data.salesRows.filter((r) => r.status !== 'cancelada');
+  const sumCash = Number(nonCancelled.reduce((s, r) => s + r.cashAmount, 0).toFixed(2));
+  const sumCard = Number(nonCancelled.reduce((s, r) => s + r.cardAmount, 0).toFixed(2));
+  const sumTransfer = Number(nonCancelled.reduce((s, r) => s + r.transferAmount, 0).toFixed(2));
   const totalsRow: (string | number)[] = [
-    'TOTALES (Completadas)',
+    'TOTALES (No canceladas)',
     '',
     `${data.summary.completedSalesCount} ventas (${data.summary.cancelledSalesCount} canceladas)`,
     '',
@@ -846,6 +880,9 @@ function buildSalesSheet(data: GeneratedReportData, companyName: string): XLSX.W
     '',
     data.summary.completedSalesUnits,
     '',
+    sumCash,
+    sumCard,
+    sumTransfer,
     '',
     '',
     data.summary.completedSalesRevenue,
@@ -853,7 +890,7 @@ function buildSalesSheet(data: GeneratedReportData, companyName: string): XLSX.W
   const allRows = [...metaRows, ...dataRows, totalsRow];
   const ws = XLSX.utils.aoa_to_sheet(allRows);
   autoFitSheetColumns(ws, allRows);
-  formatCurrencyColumns(ws, 3, dataRows.length + 1, [8, 10]);
+  formatCurrencyColumns(ws, 3, dataRows.length + 1, [8, 9, 10, 11, 13]);
   return ws;
 }
 

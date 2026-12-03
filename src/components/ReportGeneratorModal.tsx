@@ -853,12 +853,33 @@ export function ReportGeneratorModal({
                               </td>
                               <td className="py-2 px-3">{row.branchName}</td>
                               <td className="py-2 px-3">{row.customerName}</td>
-                              <td className="py-2 px-3">{row.paymentMethod}</td>
+                              <td className="py-2 px-3">
+                                {row.paymentMethod === 'Mixto' ? (
+                                  <div>
+                                    <span>Pago Mixto</span>
+                                    <div className="text-[10px] font-mono-tabular text-stone-500 dark:text-zinc-400">
+                                      {[
+                                        row.cashAmount > 0 ? `Ef ${formatCurrency(row.cashAmount)}` : '',
+                                        row.cardAmount > 0 ? `Tj ${formatCurrency(row.cardAmount)}` : '',
+                                        row.transferAmount > 0 ? `Tr ${formatCurrency(row.transferAmount)}` : '',
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  row.paymentMethod
+                                )}
+                              </td>
                               <td
-                                className={`py-2 px-3 font-medium ${
+                                className={`py-2 px-3 font-medium whitespace-nowrap ${
                                   row.status === 'cancelada'
                                     ? 'text-red-600 dark:text-red-400'
-                                    : 'text-emerald-700 dark:text-emerald-400'
+                                    : row.status === 'devuelta_parcial'
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : row.status === 'devuelta'
+                                        ? 'text-stone-500 dark:text-zinc-400'
+                                        : 'text-emerald-700 dark:text-emerald-400'
                                 }`}
                               >
                                 {row.statusLabel}
@@ -1241,7 +1262,24 @@ export function ReportGeneratorModal({
                               <td className="py-2 px-3">{row.sellerName}</td>
                               <td className="py-2 px-3">{row.customerName}</td>
                               <td className="py-2 px-3 max-w-xs">{row.itemsSummary}</td>
-                              <td className="py-2 px-3">{row.paymentMethod}</td>
+                              <td className="py-2 px-3">
+                                {row.paymentMethod === 'Mixto' ? (
+                                  <div>
+                                    <span>Pago Mixto</span>
+                                    <div className="text-[10px] font-mono-tabular text-stone-500 dark:text-zinc-400">
+                                      {[
+                                        row.cashAmount > 0 ? `Ef ${formatCurrency(row.cashAmount)}` : '',
+                                        row.cardAmount > 0 ? `Tj ${formatCurrency(row.cardAmount)}` : '',
+                                        row.transferAmount > 0 ? `Tr ${formatCurrency(row.transferAmount)}` : '',
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  row.paymentMethod
+                                )}
+                              </td>
                               <td className="py-2 px-3 text-right font-mono-tabular whitespace-nowrap">
                                 {row.discountAmount > 0 ? formatCurrency(row.discountAmount) : '—'}
                               </td>
@@ -1249,7 +1287,11 @@ export function ReportGeneratorModal({
                                 className={`py-2 px-3 font-medium whitespace-nowrap ${
                                   row.status === 'cancelada'
                                     ? 'text-red-600 dark:text-red-400'
-                                    : 'text-emerald-700 dark:text-emerald-400'
+                                    : row.status === 'devuelta_parcial'
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : row.status === 'devuelta'
+                                        ? 'text-stone-500 dark:text-zinc-400'
+                                        : 'text-emerald-700 dark:text-emerald-400'
                                 }`}
                               >
                                 {row.statusLabel}

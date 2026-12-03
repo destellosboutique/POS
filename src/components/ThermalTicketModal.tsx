@@ -1,5 +1,5 @@
 import { CheckCircle2, Printer, X } from 'lucide-react';
-import { formatCurrency, formatDateTime } from '../lib/utils';
+import { formatCurrency, formatDateTime, getSalePaymentBreakdown } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
 import {
   TICKET_WIDTH_LABELS,
@@ -12,12 +12,17 @@ import type {
   Layaway,
   LayawayPayment,
   Sale,
+  SaleReturn,
 } from '../types/boutique';
 
 export type ThermalDocument =
   | {
       type: 'sale';
       sale: Sale & { issuedLocallyAt?: Date };
+    }
+  | {
+      type: 'sale_return';
+      saleReturn: SaleReturn & { issuedLocallyAt?: Date };
     }
   | {
       type: 'layaway_payment';
@@ -57,44 +62,57 @@ export function ThermalTicketModal({
   const branchId =
     document.type === 'sale'
       ? document.sale.branchId
-      : document.type === 'layaway_payment'
-        ? document.payment.branchId
-        : document.type === 'cash_closure'
-          ? document.shift.branchId
-          : document.branchId;
+      : document.type === 'sale_return'
+        ? document.saleReturn.branchId
+        : document.type === 'layaway_payment'
+          ? document.payment.branchId
+          : document.type === 'cash_closure'
+            ? document.shift.branchId
+            : document.branchId;
 
   const branchName =
     document.type === 'sale'
       ? document.sale.branchName
-      : document.type === 'layaway_payment'
-        ? document.payment.branchName
-        : document.type === 'cash_closure'
-          ? document.shift.branchName
-          : document.branchName;
+      : document.type === 'sale_return'
+        ? document.saleReturn.branchName
+        : document.type === 'layaway_payment'
+          ? document.payment.branchName
+          : document.type === 'cash_closure'
+            ? document.shift.branchName
+            : document.branchName;
 
   const branchInfo = branches[branchId];
 
   const modalTitle =
     document.type === 'sale'
       ? `Ticket de Venta — ${document.sale.folio}`
-      : document.type === 'layaway_payment'
-        ? `Recibo de Abono — ${document.payment.receiptFolio}`
-        : document.type === 'cash_closure'
-          ? `Comprobante de Cierre — ${document.shift.folio}`
-          : `Ticket de Prueba (${TICKET_WIDTH_LABELS[widthMode]})`;
+      : document.type === 'sale_return'
+        ? `Comprobante de Devolución — ${document.saleReturn.folio}`
+        : document.type === 'layaway_payment'
+          ? `Recibo de Abono — ${document.payment.receiptFolio}`
+          : document.type === 'cash_closure'
+            ? `Comprobante de Cierre — ${document.shift.folio}`
+            : `Ticket de Prueba (${TICKET_WIDTH_LABELS[widthMode]})`;
 
   const printButtonLabel =
     document.type === 'cash_closure'
       ? 'Imprimir Corte'
-      : document.type === 'layaway_payment'
-        ? 'Imprimir Recibo'
-        : 'Imprimir Ticket';
+      : document.type === 'sale_return'
+        ? 'Imprimir Comprobante'
+        : document.type === 'layaway_payment'
+          ? 'Imprimir Recibo'
+          : 'Imprimir Ticket';
 
   const previewWidthClass = isMini58
     ? 'max-w-[230px] text-[10px]'
     : isA4
       ? 'max-w-[540px] text-xs'
       : 'max-w-[304px] text-[11px]';
+
+  const saleSplit =
+    document.type === 'sale'
+      ? getSalePaymentBreakdown(document.sale)
+      : { cash: 0, card: 0, transfer: 0 };
 
   // Layaway calculation helpers
   const layawayTotal =
@@ -168,6 +186,21 @@ export function ThermalTicketModal({
               {document.type === 'sale' && document.sale.status === 'cancelada' && (
                 <p className="mt-1 py-1 border border-black font-bold uppercase tracking-wider">
                   TICKET CANCELADO
+                </p>
+              )}
+              {document.type === 'sale' && document.sale.status === 'devuelta' && (
+                <p className="mt-1 py-1 border border-black font-bold uppercase tracking-wider">
+                  VENTA DEVUELTA
+                </p>
+              )}
+              {document.type === 'sale' && document.sale.status === 'devuelta_parcial' && (
+                <p className="mt-1 py-1 border border-black font-bold uppercase tracking-wider">
+                  DEVOLUCIÓN PARCIAL
+                </p>
+              )}
+              {document.type === 'sale_return' && (
+                <p className="font-bold uppercase tracking-wider pt-1">
+                  COMPROBANTE DE DEVOLUCIÓN
                 </p>
               )}
               {document.type === 'layaway_payment' && (
@@ -287,31 +320,90 @@ export function ThermalTicketModal({
                   </div>
                   <div className="pt-1 flex justify-between">
                     <span>Método de pago</span>
-                    <span className="font-bold">{document.sale.paymentMethod}</span>
+                    <span className="font-bold">
+                      {document.sale.paymentMethod === 'Mixto'
+                        ? 'Pago Mixto'
+                        : document.sale.paymentMethod}
+                    </span>
                   </div>
-                  {document.sale.paymentMethod === 'Tarjeta' && document.sale.cardReference && (
-                    <div className="flex justify-between">
-                      <span>Autorización</span>
-                      <span>{document.sale.cardReference}</span>
+                  {document.sale.paymentMethod === 'Mixto' ? (
+                    <div className="pt-1 pl-2 border-l border-black space-y-0.5 text-[10px]">
+                      {saleSplit.cash > 0 && (
+                        <>
+                          <div className="flex justify-between">
+                            <span>Efectivo aplicado</span>
+                            <span className="font-bold">{formatCurrency(saleSplit.cash)}</span>
+                          </div>
+                          {document.sale.cashReceived > 0 && (
+                            <div className="flex justify-between">
+                              <span>Efectivo recibido</span>
+                              <span>{formatCurrency(document.sale.cashReceived)}</span>
+                            </div>
+                          )}
+                          {document.sale.changeGiven > 0 && (
+                            <div className="flex justify-between font-bold">
+                              <span>Cambio</span>
+                              <span>{formatCurrency(document.sale.changeGiven)}</span>
+                            </div>
+                          )}
+                        </>
+                      )}
+                      {saleSplit.card > 0 && (
+                        <>
+                          <div className="flex justify-between">
+                            <span>Tarjeta</span>
+                            <span className="font-bold">{formatCurrency(saleSplit.card)}</span>
+                          </div>
+                          {document.sale.cardReference && (
+                            <div className="flex justify-between">
+                              <span>Autorización</span>
+                              <span>{document.sale.cardReference}</span>
+                            </div>
+                          )}
+                        </>
+                      )}
+                      {saleSplit.transfer > 0 && (
+                        <>
+                          <div className="flex justify-between">
+                            <span>Transferencia</span>
+                            <span className="font-bold">{formatCurrency(saleSplit.transfer)}</span>
+                          </div>
+                          {document.sale.transferReference && (
+                            <div className="flex justify-between">
+                              <span>Rastreo</span>
+                              <span>{document.sale.transferReference}</span>
+                            </div>
+                          )}
+                        </>
+                      )}
                     </div>
-                  )}
-                  {document.sale.paymentMethod === 'Transferencia' &&
-                    document.sale.transferReference && (
-                      <div className="flex justify-between">
-                        <span>Rastreo</span>
-                        <span>{document.sale.transferReference}</span>
-                      </div>
-                    )}
-                  {document.sale.paymentMethod === 'Efectivo' && (
+                  ) : (
                     <>
-                      <div className="flex justify-between">
-                        <span>Recibido</span>
-                        <span>{formatCurrency(document.sale.cashReceived)}</span>
-                      </div>
-                      <div className="flex justify-between font-bold">
-                        <span>Cambio</span>
-                        <span>{formatCurrency(document.sale.changeGiven)}</span>
-                      </div>
+                      {document.sale.paymentMethod === 'Tarjeta' && document.sale.cardReference && (
+                        <div className="flex justify-between">
+                          <span>Autorización</span>
+                          <span>{document.sale.cardReference}</span>
+                        </div>
+                      )}
+                      {document.sale.paymentMethod === 'Transferencia' &&
+                        document.sale.transferReference && (
+                          <div className="flex justify-between">
+                            <span>Rastreo</span>
+                            <span>{document.sale.transferReference}</span>
+                          </div>
+                        )}
+                      {document.sale.paymentMethod === 'Efectivo' && (
+                        <>
+                          <div className="flex justify-between">
+                            <span>Recibido</span>
+                            <span>{formatCurrency(document.sale.cashReceived)}</span>
+                          </div>
+                          <div className="flex justify-between font-bold">
+                            <span>Cambio</span>
+                            <span>{formatCurrency(document.sale.changeGiven)}</span>
+                          </div>
+                        </>
+                      )}
                     </>
                   )}
                 </div>
@@ -319,6 +411,112 @@ export function ThermalTicketModal({
                 <div className="mt-3 pt-2.5 border-t border-dashed border-black text-center text-[10px]">
                   <p className="font-bold">¡Gracias por su preferencia!</p>
                   <p className="mt-0.5">Conserve este ticket para cualquier aclaración.</p>
+                </div>
+              </>
+            )}
+
+            {/* ================= SALE RETURN DOCUMENT ================= */}
+            {document.type === 'sale_return' && (
+              <>
+                <div className="py-2 border-b border-dashed border-black space-y-0.5">
+                  <div className="flex justify-between gap-2">
+                    <span>Folio dev.:</span>
+                    <span className="font-bold">{document.saleReturn.folio}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>Ticket origen:</span>
+                    <span className="font-bold">{document.saleReturn.saleFolio}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>Fecha:</span>
+                    <span>
+                      {formatDateTime(
+                        document.saleReturn.createdAt || document.saleReturn.issuedLocallyAt
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>Procesó:</span>
+                    <span className="text-right truncate">
+                      {document.saleReturn.processedByName}
+                    </span>
+                  </div>
+                  <div className="pt-1 text-[10px]">
+                    <span className="font-bold">Motivo: </span>
+                    <span>{document.saleReturn.reason}</span>
+                  </div>
+                </div>
+
+                <div className="py-2 border-b border-dashed border-black">
+                  {isMini58 ? (
+                    <div className="space-y-2">
+                      {document.saleReturn.items.map((item, idx) => (
+                        <div
+                          key={idx}
+                          className="border-b border-dotted border-black/40 pb-1 last:border-b-0 last:pb-0"
+                        >
+                          <div className="font-bold">{item.name}</div>
+                          <div className="text-[9px]">
+                            {item.sku} · {item.size} · {item.color}
+                          </div>
+                          <div className="flex justify-between">
+                            <span>
+                              {item.quantity} × {formatCurrency(item.unitPrice)}
+                            </span>
+                            <span className="font-bold">{formatCurrency(item.lineTotal)}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-black">
+                          <th className="pb-1 font-bold">Artículo devuelto</th>
+                          <th className="pb-1 text-center font-bold">Cant</th>
+                          <th className="pb-1 text-right font-bold">Importe</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {document.saleReturn.items.map((item, idx) => (
+                          <tr
+                            key={idx}
+                            className="border-b border-dotted border-black/30 last:border-b-0"
+                          >
+                            <td className="py-1 pr-1.5 align-top">
+                              <div className="font-bold">{item.name}</div>
+                              <div className="text-[9.5px]">
+                                {item.sku} · {item.size} · {item.color}
+                              </div>
+                              <div className="text-[9.5px]">
+                                P.U. {formatCurrency(item.unitPrice)}
+                              </div>
+                            </td>
+                            <td className="py-1 text-center align-top">{item.quantity}</td>
+                            <td className="py-1 text-right font-bold align-top whitespace-nowrap">
+                              {formatCurrency(item.lineTotal)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+
+                <div className="pt-2 space-y-1">
+                  <div className="flex justify-between text-sm font-bold pt-1 border-t border-black">
+                    <span>TOTAL REEMBOLSADO</span>
+                    <span>{formatCurrency(document.saleReturn.totalRefund)}</span>
+                  </div>
+                  <div className="pt-1 flex justify-between">
+                    <span>Método de reembolso</span>
+                    <span className="font-bold">{document.saleReturn.refundMethod}</span>
+                  </div>
+                </div>
+
+                <div className="mt-3 pt-2.5 border-t border-dashed border-black text-center text-[10px]">
+                  <p className="font-bold">Prendas reintegradas al inventario.</p>
+                  <p className="mt-0.5">Conserve este comprobante de devolución.</p>
                 </div>
               </>
             )}
@@ -501,6 +699,30 @@ export function ThermalTicketModal({
                     <span>{formatCurrency(document.shift.layawayTotal || 0)}</span>
                   </div>
                 </div>
+
+                {((document.shift.returnsCount || 0) > 0 || (document.shift.returnsTotal || 0) > 0) && (
+                  <div className="py-2 border-b border-dashed border-black space-y-0.5">
+                    <p className="font-bold">
+                      DEVOLUCIONES ({document.shift.returnsCount || 0})
+                    </p>
+                    <div className="flex justify-between">
+                      <span>Efectivo</span>
+                      <span>-{formatCurrency(document.shift.returnsCash || 0)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Tarjeta</span>
+                      <span>-{formatCurrency(document.shift.returnsCard || 0)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Transferencia</span>
+                      <span>-{formatCurrency(document.shift.returnsTransfer || 0)}</span>
+                    </div>
+                    <div className="flex justify-between font-bold pt-0.5">
+                      <span>Subtotal devoluciones</span>
+                      <span>-{formatCurrency(document.shift.returnsTotal || 0)}</span>
+                    </div>
+                  </div>
+                )}
 
                 <div className="py-2 space-y-1">
                   <div className="flex justify-between">

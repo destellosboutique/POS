@@ -16,6 +16,7 @@ import { layawayService, salesService } from '../services/dataProvider';
 import {
   formatCurrency,
   formatDateTime,
+  getSalePaymentBreakdown,
   toMillis,
   truncateStr,
 } from '../lib/utils';
@@ -26,6 +27,7 @@ import {
   type CashRegisterShift,
   type LayawayPayment,
   type Sale,
+  type SaleReturn,
 } from '../types/boutique';
 import { ThermalTicketModal } from './ThermalTicketModal';
 
@@ -55,6 +57,8 @@ export function CashRegisterTab({
   const [loadingShifts, setLoadingShifts] = useState(true);
   const [layawayPayments, setLayawayPayments] = useState<LayawayPayment[]>([]);
   const [loadingPayments, setLoadingPayments] = useState(true);
+  const [saleReturns, setSaleReturns] = useState<SaleReturn[]>([]);
+  const [loadingReturns, setLoadingReturns] = useState(true);
 
   const [openingFundInput, setOpeningFundInput] = useState('');
   const [openingSubmitting, setOpeningSubmitting] = useState(false);
@@ -122,6 +126,26 @@ export function CashRegisterTab({
     return () => unsub();
   }, [profile?.id, activeBranch]);
 
+  // Subscribe to sale_returns for activeBranch
+  useEffect(() => {
+    if (!profile) return;
+    setLoadingReturns(true);
+
+    const unsub = salesService.subscribeSaleReturns(
+      { branchId: activeBranch, limitCount: 250 },
+      (list) => {
+        setSaleReturns(list);
+        setLoadingReturns(false);
+      },
+      (err) => {
+        setLoadingReturns(false);
+        console.error(err);
+      }
+    );
+
+    return () => unsub();
+  }, [profile?.id, activeBranch]);
+
   // Reset form inputs when switching branch
   useEffect(() => {
     setOpeningFundInput('');
@@ -153,6 +177,11 @@ export function CashRegisterTab({
         layawayCard: 0,
         layawayTransfer: 0,
         layawayTotal: 0,
+        returnsCount: 0,
+        returnsCash: 0,
+        returnsCard: 0,
+        returnsTransfer: 0,
+        returnsTotal: 0,
         expectedCashTotal: 0,
         totalCard: 0,
         totalTransfer: 0,
@@ -177,15 +206,22 @@ export function CashRegisterTab({
       return ms >= openedMs;
     });
 
+    const shiftReturns = saleReturns.filter((r) => {
+      if (r.branchId !== activeBranch) return false;
+      const ms = toMillis(r.createdAt);
+      if (!ms) return false;
+      return ms >= openedMs;
+    });
+
     let directSalesCash = 0;
     let directSalesCard = 0;
     let directSalesTransfer = 0;
 
     for (const s of shiftSales) {
-      const amt = Number(s.total) || 0;
-      if (s.paymentMethod === 'Efectivo') directSalesCash += amt;
-      else if (s.paymentMethod === 'Tarjeta') directSalesCard += amt;
-      else if (s.paymentMethod === 'Transferencia') directSalesTransfer += amt;
+      const split = getSalePaymentBreakdown(s);
+      directSalesCash += split.cash;
+      directSalesCard += split.card;
+      directSalesTransfer += split.transfer;
     }
 
     let layawayCash = 0;
@@ -199,6 +235,17 @@ export function CashRegisterTab({
       else if (p.paymentMethod === 'Transferencia') layawayTransfer += amt;
     }
 
+    let returnsCash = 0;
+    let returnsCard = 0;
+    let returnsTransfer = 0;
+
+    for (const r of shiftReturns) {
+      const amt = Number(r.totalRefund) || 0;
+      if (r.refundMethod === 'Efectivo') returnsCash += amt;
+      else if (r.refundMethod === 'Tarjeta') returnsCard += amt;
+      else if (r.refundMethod === 'Transferencia') returnsTransfer += amt;
+    }
+
     directSalesCash = round2(directSalesCash);
     directSalesCard = round2(directSalesCard);
     directSalesTransfer = round2(directSalesTransfer);
@@ -209,12 +256,17 @@ export function CashRegisterTab({
     layawayTransfer = round2(layawayTransfer);
     const layawayTotal = round2(layawayCash + layawayCard + layawayTransfer);
 
+    returnsCash = round2(returnsCash);
+    returnsCard = round2(returnsCard);
+    returnsTransfer = round2(returnsTransfer);
+    const returnsTotal = round2(returnsCash + returnsCard + returnsTransfer);
+
     const expectedCashTotal = round2(
-      (Number(openShift.openingFund) || 0) + directSalesCash + layawayCash
+      (Number(openShift.openingFund) || 0) + directSalesCash + layawayCash - returnsCash
     );
-    const totalCard = round2(directSalesCard + layawayCard);
-    const totalTransfer = round2(directSalesTransfer + layawayTransfer);
-    const grandTotalIncome = round2(directSalesTotal + layawayTotal);
+    const totalCard = round2(directSalesCard + layawayCard - returnsCard);
+    const totalTransfer = round2(directSalesTransfer + layawayTransfer - returnsTransfer);
+    const grandTotalIncome = round2(directSalesTotal + layawayTotal - returnsTotal);
 
     return {
       directSalesCount: shiftSales.length,
@@ -227,12 +279,17 @@ export function CashRegisterTab({
       layawayCard,
       layawayTransfer,
       layawayTotal,
+      returnsCount: shiftReturns.length,
+      returnsCash,
+      returnsCard,
+      returnsTransfer,
+      returnsTotal,
       expectedCashTotal,
       totalCard,
       totalTransfer,
       grandTotalIncome,
     };
-  }, [openShift, sales, layawayPayments, activeBranch]);
+  }, [openShift, sales, layawayPayments, saleReturns, activeBranch]);
 
   if (!profile) return null;
 
@@ -403,7 +460,7 @@ export function CashRegisterTab({
           </div>
         )}
 
-        {loadingShifts || loadingPayments ? (
+        {loadingShifts || loadingPayments || loadingReturns ? (
           <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-3">
             {[1, 2, 3].map((i) => (
               <div
@@ -511,8 +568,9 @@ export function CashRegisterTab({
                   {formatCurrency(shiftSummary.expectedCashTotal)}
                 </p>
                 <p className="mt-1 text-[11px] text-stone-500 dark:text-zinc-400 font-mono-tabular">
-                  Fondo {formatCurrency(openShift.openingFund)} + Efectivo del turno{' '}
+                  Fondo {formatCurrency(openShift.openingFund)} + Efec.{' '}
                   {formatCurrency(shiftSummary.directSalesCash + shiftSummary.layawayCash)}
+                  {shiftSummary.returnsCash > 0 ? ` - Dev. ${formatCurrency(shiftSummary.returnsCash)}` : ''}
                 </p>
               </div>
 
@@ -527,6 +585,7 @@ export function CashRegisterTab({
                 <p className="mt-1 text-[11px] text-stone-500 dark:text-zinc-400 font-mono-tabular">
                   Ventas {formatCurrency(shiftSummary.directSalesCard)} + Abonos{' '}
                   {formatCurrency(shiftSummary.layawayCard)}
+                  {shiftSummary.returnsCard > 0 ? ` - Dev. ${formatCurrency(shiftSummary.returnsCard)}` : ''}
                 </p>
               </div>
 
@@ -541,6 +600,7 @@ export function CashRegisterTab({
                 <p className="mt-1 text-[11px] text-stone-500 dark:text-zinc-400 font-mono-tabular">
                   Ventas {formatCurrency(shiftSummary.directSalesTransfer)} + Abonos{' '}
                   {formatCurrency(shiftSummary.layawayTransfer)}
+                  {shiftSummary.returnsTransfer > 0 ? ` - Dev. ${formatCurrency(shiftSummary.returnsTransfer)}` : ''}
                 </p>
               </div>
 
@@ -554,6 +614,7 @@ export function CashRegisterTab({
                 </p>
                 <p className="mt-1 text-[11px] text-stone-600 dark:text-zinc-400 font-mono-tabular">
                   {shiftSummary.directSalesCount} venta(s) · {shiftSummary.layawayPaymentsCount} abono(s)
+                  {shiftSummary.returnsCount > 0 ? ` · ${shiftSummary.returnsCount} dev.` : ''}
                 </p>
               </div>
             </div>
@@ -626,6 +687,29 @@ export function CashRegisterTab({
                         </td>
                         <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100 whitespace-nowrap">
                           {formatCurrency(shiftSummary.layawayTotal)}
+                        </td>
+                      </tr>
+
+                      <tr>
+                        <td className="py-3 px-4">
+                          <div className="font-medium text-red-700 dark:text-red-400">
+                            Devoluciones realizadas (-)
+                          </div>
+                          <div className="text-xs text-stone-500 dark:text-zinc-400 font-mono-tabular">
+                            {shiftSummary.returnsCount} devolución(es) en el turno
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono-tabular text-red-700 dark:text-red-400 whitespace-nowrap">
+                          {shiftSummary.returnsCash > 0 ? `-${formatCurrency(shiftSummary.returnsCash)}` : formatCurrency(0)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono-tabular text-red-700 dark:text-red-400 whitespace-nowrap">
+                          {shiftSummary.returnsCard > 0 ? `-${formatCurrency(shiftSummary.returnsCard)}` : formatCurrency(0)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono-tabular text-red-700 dark:text-red-400 whitespace-nowrap">
+                          {shiftSummary.returnsTransfer > 0 ? `-${formatCurrency(shiftSummary.returnsTransfer)}` : formatCurrency(0)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-red-700 dark:text-red-400 whitespace-nowrap">
+                          {shiftSummary.returnsTotal > 0 ? `-${formatCurrency(shiftSummary.returnsTotal)}` : formatCurrency(0)}
                         </td>
                       </tr>
 
@@ -822,6 +906,7 @@ export function CashRegisterTab({
                           <div className="text-[11px] text-stone-500 dark:text-zinc-400">
                             {shift.directSalesCount || 0} venta(s) ·{' '}
                             {shift.layawayPaymentsCount || 0} abono(s)
+                            {(shift.returnsCount || 0) > 0 ? ` · ${shift.returnsCount} dev.` : ''}
                           </div>
                         </td>
                         <td className="py-3 px-4 text-right font-mono-tabular text-stone-800 dark:text-zinc-200 whitespace-nowrap">

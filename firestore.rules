@@ -31,6 +31,10 @@ service cloud.firestore {
       return m in ['Efectivo', 'Tarjeta', 'Transferencia'];
     }
 
+    function isValidSalePaymentMethod(m) {
+      return m in ['Efectivo', 'Tarjeta', 'Transferencia', 'Mixto'];
+    }
+
     function isValidPermissions(p) {
       return p is map
         && p.keys().hasAll(['viewInventory', 'addProduct', 'restockInventory', 'discardStock', 'performSales', 'viewOtherBranchesStock'])
@@ -90,6 +94,25 @@ service cloud.firestore {
         && items[0] is map
         && items[0].keys().hasAll(['productId', 'sku', 'name', 'size', 'color', 'unitPrice', 'quantity', 'lineTotal'])
         && items[0].keys().hasOnly(['productId', 'sku', 'name', 'size', 'color', 'unitPrice', 'quantity', 'lineTotal'])
+        && items[0].productId is string && items[0].productId.size() >= 1 && items[0].productId.size() <= 128
+        && items[0].sku is string && items[0].sku.size() >= 1 && items[0].sku.size() <= 64
+        && items[0].name is string && items[0].name.size() >= 1 && items[0].name.size() <= 140
+        && items[0].size is string && items[0].size.size() <= 32
+        && items[0].color is string && items[0].color.size() <= 48
+        && (items[0].unitPrice is int || items[0].unitPrice is float) && items[0].unitPrice >= 0
+        && items[0].quantity is int && items[0].quantity >= 1
+        && (items[0].lineTotal is int || items[0].lineTotal is float) && items[0].lineTotal >= 0;
+    }
+
+    function isValidReturnItems(items) {
+      return items is list
+        && items.size() >= 1
+        && items.size() <= 50
+        && items[0] is map
+        && items[0].keys().hasAll(['productId', 'sku', 'name', 'size', 'color', 'unitPrice', 'quantity', 'lineTotal'])
+        && items[0].keys().hasOnly(['saleItemId', 'itemIndex', 'productId', 'sku', 'name', 'size', 'color', 'unitPrice', 'quantity', 'lineTotal'])
+        && (!('itemIndex' in items[0].keys()) || (items[0].itemIndex is int && items[0].itemIndex >= 0))
+        && (!('saleItemId' in items[0].keys()) || (items[0].saleItemId is int || (items[0].saleItemId is string && items[0].saleItemId.size() <= 64)))
         && items[0].productId is string && items[0].productId.size() >= 1 && items[0].productId.size() <= 128
         && items[0].sku is string && items[0].sku.size() >= 1 && items[0].sku.size() <= 64
         && items[0].name is string && items[0].name.size() >= 1 && items[0].name.size() <= 140
@@ -192,7 +215,7 @@ service cloud.firestore {
 
     function isValidSale(data) {
       return data.keys().hasAll(['folio', 'branchId', 'branchName', 'sellerUid', 'sellerName', 'sellerUsuario', 'items', 'subtotal', 'discountType', 'discountValue', 'discountAmount', 'total', 'paymentMethod', 'cashReceived', 'changeGiven', 'cardReference', 'createdAt'])
-        && data.keys().hasOnly(['folio', 'branchId', 'branchName', 'sellerUid', 'sellerName', 'sellerUsuario', 'items', 'subtotal', 'discountType', 'discountValue', 'discountAmount', 'total', 'paymentMethod', 'cashReceived', 'changeGiven', 'cardReference', 'transferReference', 'customerId', 'customerName', 'status', 'cancelledAt', 'cancelledByUid', 'cancelledByName', 'cancellationReason', 'updatedAt', 'createdAt'])
+        && data.keys().hasOnly(['folio', 'branchId', 'branchName', 'sellerUid', 'sellerName', 'sellerUsuario', 'items', 'subtotal', 'discountType', 'discountValue', 'discountAmount', 'total', 'paymentMethod', 'cashAmount', 'cardAmount', 'transferAmount', 'cashReceived', 'changeGiven', 'cardReference', 'transferReference', 'customerId', 'customerName', 'status', 'cancelledAt', 'cancelledByUid', 'cancelledByName', 'cancellationReason', 'updatedAt', 'createdAt'])
         && data.folio is string && data.folio.size() >= 1 && data.folio.size() <= 40
         && isValidBranchId(data.branchId)
         && data.branchName is string && data.branchName.size() >= 1 && data.branchName.size() <= 80
@@ -205,19 +228,41 @@ service cloud.firestore {
         && (data.discountValue is int || data.discountValue is float) && data.discountValue >= 0
         && (data.discountAmount is int || data.discountAmount is float) && data.discountAmount >= 0
         && (data.total is int || data.total is float) && data.total >= 0
-        && isValidPaymentMethod(data.paymentMethod)
+        && isValidSalePaymentMethod(data.paymentMethod)
+        && (!('cashAmount' in data.keys()) || ((data.cashAmount is int || data.cashAmount is float) && data.cashAmount >= 0))
+        && (!('cardAmount' in data.keys()) || ((data.cardAmount is int || data.cardAmount is float) && data.cardAmount >= 0))
+        && (!('transferAmount' in data.keys()) || ((data.transferAmount is int || data.transferAmount is float) && data.transferAmount >= 0))
         && (data.cashReceived is int || data.cashReceived is float) && data.cashReceived >= 0
         && (data.changeGiven is int || data.changeGiven is float) && data.changeGiven >= 0
         && data.cardReference is string && data.cardReference.size() <= 64
         && (!('transferReference' in data.keys()) || (data.transferReference is string && data.transferReference.size() <= 64))
         && (!('customerId' in data.keys()) || (data.customerId is string && data.customerId.size() <= 128))
         && (!('customerName' in data.keys()) || (data.customerName is string && data.customerName.size() <= 120))
-        && (!('status' in data.keys()) || data.status in ['completada', 'cancelada'])
+        && (!('status' in data.keys()) || data.status in ['completada', 'cancelada', 'devuelta_parcial', 'devuelta'])
         && (!('cancelledAt' in data.keys()) || data.cancelledAt is timestamp)
         && (!('cancelledByUid' in data.keys()) || isValidId(data.cancelledByUid))
         && (!('cancelledByName' in data.keys()) || (data.cancelledByName is string && data.cancelledByName.size() <= 120))
         && (!('cancellationReason' in data.keys()) || (data.cancellationReason is string && data.cancellationReason.size() <= 300))
         && (!('updatedAt' in data.keys()) || data.updatedAt is timestamp)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSaleReturn(data) {
+      return data.keys().hasAll(['id', 'folio', 'saleId', 'saleFolio', 'branchId', 'branchName', 'processedByUid', 'processedByName', 'processedByUsuario', 'refundMethod', 'totalRefund', 'reason', 'items', 'createdAt'])
+        && data.keys().hasOnly(['id', 'folio', 'saleId', 'saleFolio', 'branchId', 'branchName', 'processedByUid', 'processedByName', 'processedByUsuario', 'refundMethod', 'totalRefund', 'reason', 'items', 'createdAt'])
+        && isValidId(data.id)
+        && data.folio is string && data.folio.size() >= 1 && data.folio.size() <= 48
+        && isValidId(data.saleId)
+        && data.saleFolio is string && data.saleFolio.size() >= 1 && data.saleFolio.size() <= 40
+        && isValidBranchId(data.branchId)
+        && data.branchName is string && data.branchName.size() >= 1 && data.branchName.size() <= 80
+        && isValidId(data.processedByUid)
+        && data.processedByName is string && data.processedByName.size() >= 1 && data.processedByName.size() <= 120
+        && data.processedByUsuario is string && data.processedByUsuario.size() >= 1 && data.processedByUsuario.size() <= 64
+        && isValidPaymentMethod(data.refundMethod)
+        && (data.totalRefund is int || data.totalRefund is float) && data.totalRefund > 0
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 300
+        && isValidReturnItems(data.items)
         && data.createdAt is timestamp;
     }
 
@@ -295,7 +340,7 @@ service cloud.firestore {
 
     function isValidCashRegister(data) {
       return data.keys().hasAll(['id', 'folio', 'branchId', 'branchName', 'status', 'openingFund', 'openedByUid', 'openedByName', 'openedByUsuario', 'openedAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'folio', 'branchId', 'branchName', 'status', 'openingFund', 'openedByUid', 'openedByName', 'openedByUsuario', 'openedAt', 'updatedAt', 'closedByUid', 'closedByName', 'closedByUsuario', 'closedAt', 'directSalesCount', 'directSalesCash', 'directSalesCard', 'directSalesTransfer', 'directSalesTotal', 'layawayPaymentsCount', 'layawayCash', 'layawayCard', 'layawayTransfer', 'layawayTotal', 'expectedCashTotal', 'totalCard', 'totalTransfer', 'grandTotalIncome', 'countedCash', 'difference', 'observations'])
+        && data.keys().hasOnly(['id', 'folio', 'branchId', 'branchName', 'status', 'openingFund', 'openedByUid', 'openedByName', 'openedByUsuario', 'openedAt', 'updatedAt', 'closedByUid', 'closedByName', 'closedByUsuario', 'closedAt', 'directSalesCount', 'directSalesCash', 'directSalesCard', 'directSalesTransfer', 'directSalesTotal', 'layawayPaymentsCount', 'layawayCash', 'layawayCard', 'layawayTransfer', 'layawayTotal', 'returnsCount', 'returnsCash', 'returnsCard', 'returnsTransfer', 'returnsTotal', 'expectedCashTotal', 'totalCard', 'totalTransfer', 'grandTotalIncome', 'countedCash', 'difference', 'observations'])
         && isValidId(data.id)
         && data.folio is string && data.folio.size() >= 1 && data.folio.size() <= 48
         && isValidBranchId(data.branchId)
@@ -321,10 +366,15 @@ service cloud.firestore {
         && (!('layawayCard' in data.keys()) || ((data.layawayCard is int || data.layawayCard is float) && data.layawayCard >= 0))
         && (!('layawayTransfer' in data.keys()) || ((data.layawayTransfer is int || data.layawayTransfer is float) && data.layawayTransfer >= 0))
         && (!('layawayTotal' in data.keys()) || ((data.layawayTotal is int || data.layawayTotal is float) && data.layawayTotal >= 0))
-        && (!('expectedCashTotal' in data.keys()) || ((data.expectedCashTotal is int || data.expectedCashTotal is float) && data.expectedCashTotal >= 0))
-        && (!('totalCard' in data.keys()) || ((data.totalCard is int || data.totalCard is float) && data.totalCard >= 0))
-        && (!('totalTransfer' in data.keys()) || ((data.totalTransfer is int || data.totalTransfer is float) && data.totalTransfer >= 0))
-        && (!('grandTotalIncome' in data.keys()) || ((data.grandTotalIncome is int || data.grandTotalIncome is float) && data.grandTotalIncome >= 0))
+        && (!('returnsCount' in data.keys()) || (data.returnsCount is int && data.returnsCount >= 0))
+        && (!('returnsCash' in data.keys()) || ((data.returnsCash is int || data.returnsCash is float) && data.returnsCash >= 0))
+        && (!('returnsCard' in data.keys()) || ((data.returnsCard is int || data.returnsCard is float) && data.returnsCard >= 0))
+        && (!('returnsTransfer' in data.keys()) || ((data.returnsTransfer is int || data.returnsTransfer is float) && data.returnsTransfer >= 0))
+        && (!('returnsTotal' in data.keys()) || ((data.returnsTotal is int || data.returnsTotal is float) && data.returnsTotal >= 0))
+        && (!('expectedCashTotal' in data.keys()) || (data.expectedCashTotal is int || data.expectedCashTotal is float))
+        && (!('totalCard' in data.keys()) || (data.totalCard is int || data.totalCard is float))
+        && (!('totalTransfer' in data.keys()) || (data.totalTransfer is int || data.totalTransfer is float))
+        && (!('grandTotalIncome' in data.keys()) || (data.grandTotalIncome is int || data.grandTotalIncome is float))
         && (!('countedCash' in data.keys()) || ((data.countedCash is int || data.countedCash is float) && data.countedCash >= 0))
         && (!('difference' in data.keys()) || (data.difference is int || data.difference is float))
         && (!('observations' in data.keys()) || (data.observations is string && data.observations.size() <= 500));
@@ -338,7 +388,7 @@ service cloud.firestore {
         && data.userUsuario is string && data.userUsuario.size() >= 1 && data.userUsuario.size() <= 64
         && isValidId(data.branchId)
         && data.branchName is string && data.branchName.size() >= 1 && data.branchName.size() <= 80
-        && data.actionType in ['INICIO_SESION', 'CIERRE_SESION', 'CREACION_USUARIO', 'EDICION_USUARIO', 'CAMBIO_PERMISOS', 'ALTA_PRODUCTO', 'IMPORTACION_EXCEL', 'ENTRADA_STOCK', 'DESCARTE_STOCK', 'VACIADO_INVENTARIO', 'VENTA_REALIZADA', 'VENTA_CANCELADA', 'CONFIGURACION_SUCURSALES', 'CONFIGURACION_CATEGORIAS', 'CONFIGURACION_EMPRESA', 'CREACION_CLIENTE', 'EDICION_CLIENTE', 'ELIMINACION_CLIENTE', 'APARTADO_CREADO', 'ABONO_APARTADO', 'APARTADO_LIQUIDADO', 'APARTADO_ENTREGADO', 'APARTADO_CANCELADO', 'APERTURA_CAJA', 'CIERRE_CAJA']
+        && data.actionType in ['INICIO_SESION', 'CIERRE_SESION', 'CREACION_USUARIO', 'EDICION_USUARIO', 'CAMBIO_PERMISOS', 'ALTA_PRODUCTO', 'IMPORTACION_EXCEL', 'ENTRADA_STOCK', 'DESCARTE_STOCK', 'VACIADO_INVENTARIO', 'VENTA_REALIZADA', 'VENTA_CANCELADA', 'DEVOLUCION_VENTA', 'CONFIGURACION_SUCURSALES', 'CONFIGURACION_CATEGORIAS', 'CONFIGURACION_EMPRESA', 'CREACION_CLIENTE', 'EDICION_CLIENTE', 'ELIMINACION_CLIENTE', 'APARTADO_CREADO', 'ABONO_APARTADO', 'APARTADO_LIQUIDADO', 'APARTADO_ENTREGADO', 'APARTADO_CANCELADO', 'APERTURA_CAJA', 'CIERRE_CAJA']
         && data.description is string && data.description.size() >= 1 && data.description.size() <= 600
         && data.createdAt is timestamp;
     }
@@ -413,16 +463,31 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if isValidId(saleId)
         && isValidSale(incoming())
-        && (!('status' in existing().keys()) || existing().status != 'cancelada')
-        && incoming().status == 'cancelada'
         && incoming().folio == existing().folio
         && incoming().branchId == existing().branchId
         && incoming().sellerUid == existing().sellerUid
         && incoming().total == existing().total
         && incoming().createdAt == existing().createdAt
-        && incoming().cancelledAt == request.time
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledAt', 'cancelledByUid', 'cancelledByName', 'cancellationReason', 'updatedAt']);
+        && (
+          ((!('status' in existing().keys()) || existing().status == 'completada')
+            && incoming().status == 'cancelada'
+            && incoming().cancelledAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledAt', 'cancelledByUid', 'cancelledByName', 'cancellationReason', 'updatedAt']))
+          || ((!('status' in existing().keys()) || existing().status in ['completada', 'devuelta_parcial'])
+            && incoming().status in ['devuelta_parcial', 'devuelta']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+    }
+
+    match /sale_returns/{returnId} {
+      allow get: if isValidId(returnId);
+      allow list: if request.query.limit <= 5000;
+      allow create: if isValidId(returnId)
+        && isValidSaleReturn(incoming())
+        && incoming().id == returnId
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/sales/$(incoming().saleId));
     }
 
     match /customers/{customerId} {
@@ -506,7 +571,7 @@ service cloud.firestore {
         && incoming().openedAt == existing().openedAt
         && incoming().closedAt == request.time
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'closedByUid', 'closedByName', 'closedByUsuario', 'closedAt', 'updatedAt', 'directSalesCount', 'directSalesCash', 'directSalesCard', 'directSalesTransfer', 'directSalesTotal', 'layawayPaymentsCount', 'layawayCash', 'layawayCard', 'layawayTransfer', 'layawayTotal', 'expectedCashTotal', 'totalCard', 'totalTransfer', 'grandTotalIncome', 'countedCash', 'difference', 'observations']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'closedByUid', 'closedByName', 'closedByUsuario', 'closedAt', 'updatedAt', 'directSalesCount', 'directSalesCash', 'directSalesCard', 'directSalesTransfer', 'directSalesTotal', 'layawayPaymentsCount', 'layawayCash', 'layawayCard', 'layawayTransfer', 'layawayTotal', 'returnsCount', 'returnsCash', 'returnsCard', 'returnsTransfer', 'returnsTotal', 'expectedCashTotal', 'totalCard', 'totalTransfer', 'grandTotalIncome', 'countedCash', 'difference', 'observations']);
     }
 
     match /audit_logs/{logId} {

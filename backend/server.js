@@ -136,6 +136,12 @@ function formatCashShiftFolio(branchId, date = new Date()) {
   return `CAJA-${prefix}-${y}${m}${d}-${hh}${mm}`;
 }
 
+function formatSaleReturnFolio(branchId, sequence) {
+  const prefix = getBranchFolioPrefix(branchId);
+  const padded = String(Math.max(1, Math.floor(sequence))).padStart(5, '0');
+  return `DEV-${prefix}-${padded}`;
+}
+
 function mapUserRow(row, { exposePinHash = false } = {}) {
   return {
     id: row.id,
@@ -204,6 +210,7 @@ function mapCustomerRow(row) {
 
 function mapSaleItemRow(row) {
   return {
+    id: row.id !== undefined && row.id !== null ? row.id : undefined,
     productId: row.product_id || '',
     sku: row.sku,
     name: row.name,
@@ -231,6 +238,9 @@ function mapSaleRow(row, items = []) {
     discountAmount: Number(row.discount_amount || 0),
     total: Number(row.total || 0),
     paymentMethod: row.payment_method,
+    cashAmount: Number(row.cash_amount || 0),
+    cardAmount: Number(row.card_amount || 0),
+    transferAmount: Number(row.transfer_amount || 0),
     cashReceived: Number(row.cash_received || 0),
     changeGiven: Number(row.change_given || 0),
     cardReference: row.card_reference || '',
@@ -244,6 +254,41 @@ function mapSaleRow(row, items = []) {
     cancellationReason: row.cancellation_reason || undefined,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
+  };
+}
+
+function mapSaleReturnItemRow(row) {
+  return {
+    id: row.id !== undefined && row.id !== null ? row.id : undefined,
+    saleItemId: row.sale_item_id !== undefined && row.sale_item_id !== null ? row.sale_item_id : undefined,
+    itemIndex: Number(row.item_index || 0),
+    productId: row.product_id || '',
+    sku: row.sku,
+    name: row.name,
+    size: row.size,
+    color: row.color,
+    unitPrice: Number(row.unit_price || 0),
+    quantity: Number(row.quantity || 0),
+    lineTotal: Number(row.line_total || 0),
+  };
+}
+
+function mapSaleReturnRow(row, items = []) {
+  return {
+    id: row.id,
+    folio: row.folio,
+    saleId: row.sale_id,
+    saleFolio: row.sale_folio,
+    branchId: row.branch_id,
+    branchName: row.branch_name,
+    processedByUid: row.processed_by_uid || 'system',
+    processedByName: row.processed_by_name,
+    processedByUsuario: row.processed_by_usuario || '',
+    refundMethod: row.refund_method,
+    totalRefund: Number(row.total_refund || 0),
+    reason: row.reason || '',
+    items,
+    createdAt: toIso(row.created_at),
   };
 }
 
@@ -330,6 +375,11 @@ function mapCashClosureRow(row) {
     layawayCard: Number(row.layaway_card || 0),
     layawayTransfer: Number(row.layaway_transfer || 0),
     layawayTotal: Number(row.layaway_total || 0),
+    returnsCount: Number(row.returns_count || 0),
+    returnsCash: Number(row.returns_cash || 0),
+    returnsCard: Number(row.returns_card || 0),
+    returnsTransfer: Number(row.returns_transfer || 0),
+    returnsTotal: Number(row.returns_total || 0),
     expectedCashTotal: Number(row.expected_cash_total || 0),
     totalCard: Number(row.total_card || 0),
     totalTransfer: Number(row.total_transfer || 0),
@@ -1963,6 +2013,9 @@ app.post(
       discountAmount = 0,
       total = 0,
       paymentMethod,
+      cashAmount = 0,
+      cardAmount = 0,
+      transferAmount = 0,
       cashReceived = 0,
       changeGiven = 0,
       cardReference = '',
@@ -1973,6 +2026,66 @@ app.post(
 
     if (!branchId || !Array.isArray(items) || items.length === 0) {
       throw new HttpError(400, 'La venta requiere sucursal y al menos un producto.');
+    }
+
+    if (!['Efectivo', 'Tarjeta', 'Transferencia', 'Mixto'].includes(paymentMethod)) {
+      throw new HttpError(400, 'Método de pago inválido.');
+    }
+
+    const totalNum = Math.max(0, Number(Number(total || 0).toFixed(2)));
+    let finalCashAmount = 0;
+    let finalCardAmount = 0;
+    let finalTransferAmount = 0;
+    let finalCashReceived = totalNum;
+    let finalChangeGiven = 0;
+    let finalCardRef = '';
+    let finalTransferRef = '';
+
+    if (paymentMethod === 'Efectivo') {
+      finalCashAmount = totalNum;
+      finalCashReceived = Number(Number(cashReceived || 0).toFixed(2));
+      if (finalCashReceived + 0.001 < totalNum) {
+        throw new HttpError(400, 'El efectivo recibido es menor al total a cobrar.');
+      }
+      finalChangeGiven = Number(Math.max(0, finalCashReceived - totalNum).toFixed(2));
+    } else if (paymentMethod === 'Tarjeta') {
+      finalCardAmount = totalNum;
+      finalCardRef = truncateStr(cardReference, 64);
+    } else if (paymentMethod === 'Transferencia') {
+      finalTransferAmount = totalNum;
+      finalTransferRef = truncateStr(transferReference, 64);
+    } else {
+      const rawCard = Math.max(0, Number(Number(cardAmount || 0).toFixed(2)));
+      const rawTransfer = Math.max(0, Number(Number(transferAmount || 0).toFixed(2)));
+      const rawCash = Math.max(0, Number(Number(cashAmount || 0).toFixed(2)));
+      if (rawCard + rawTransfer - 0.001 > totalNum) {
+        throw new HttpError(
+          400,
+          'La suma de tarjeta y transferencia no puede exceder el total de la venta.'
+        );
+      }
+      if (rawCash + rawCard + rawTransfer + 0.001 < totalNum) {
+        throw new HttpError(
+          400,
+          'La suma de los métodos de pago mixtos debe cubrir el total de la venta.'
+        );
+      }
+      finalCardAmount = rawCard;
+      finalTransferAmount = rawTransfer;
+      finalCashAmount = Number(Math.max(0, totalNum - rawCard - rawTransfer).toFixed(2));
+      const cashHanded = Number(Number(cashReceived || 0).toFixed(2));
+      finalCashReceived =
+        finalCashAmount > 0 ? Math.max(finalCashAmount, cashHanded > 0 ? cashHanded : rawCash) : 0;
+      if (finalCashAmount > 0 && cashHanded > 0 && cashHanded + 0.001 < finalCashAmount) {
+        throw new HttpError(
+          400,
+          'El efectivo entregado es menor a la parte en efectivo del pago mixto.'
+        );
+      }
+      finalChangeGiven =
+        finalCashAmount > 0 ? Number(Math.max(0, finalCashReceived - finalCashAmount).toFixed(2)) : 0;
+      finalCardRef = finalCardAmount > 0 ? truncateStr(cardReference, 64) : '';
+      finalTransferRef = finalTransferAmount > 0 ? truncateStr(transferReference, 64) : '';
     }
 
     const createdSale = await withTransaction(async (conn) => {
@@ -2040,16 +2153,14 @@ app.post(
       }
 
       const saleId = generateId('sale');
-      const finalCardRef = paymentMethod === 'Tarjeta' ? truncateStr(cardReference, 64) : '';
-      const finalTransferRef =
-        paymentMethod === 'Transferencia' ? truncateStr(transferReference, 64) : '';
 
       await conn.query(
         `INSERT INTO sales (
           id, folio, branch_id, branch_name, seller_uid, seller_name, seller_usuario,
           customer_id, customer_name, subtotal, discount_type, discount_value, discount_amount,
-          total, payment_method, cash_received, change_given, card_reference, transfer_reference, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completada')`,
+          total, payment_method, cash_amount, card_amount, transfer_amount,
+          cash_received, change_given, card_reference, transfer_reference, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completada')`,
         [
           saleId,
           assignedFolio,
@@ -2064,17 +2175,21 @@ app.post(
           discountType,
           Number(discountValue),
           Number(discountAmount),
-          Number(total),
+          totalNum,
           paymentMethod,
-          paymentMethod === 'Efectivo' ? Number(cashReceived) : Number(total),
-          paymentMethod === 'Efectivo' ? Number(changeGiven) : 0,
+          finalCashAmount,
+          finalCardAmount,
+          finalTransferAmount,
+          finalCashReceived,
+          finalChangeGiven,
           finalCardRef,
           finalTransferRef,
         ]
       );
 
+      const insertedItems = [];
       for (const item of validatedItems) {
-        await conn.query(
+        const [itemInsert] = await conn.query(
           `INSERT INTO sale_items (
             sale_id, product_id, sku, name, size, color, unit_price, quantity, line_total
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -2090,15 +2205,18 @@ app.post(
             item.lineTotal,
           ]
         );
+        insertedItems.push({ ...item, id: itemInsert.insertId });
       }
 
-      const totalUnits = validatedItems.reduce((sum, it) => sum + it.quantity, 0);
+      const totalUnits = insertedItems.reduce((sum, it) => sum + it.quantity, 0);
       const refText =
-        paymentMethod === 'Tarjeta' && finalCardRef
-          ? ` (Ref. tarjeta: ${finalCardRef})`
-          : paymentMethod === 'Transferencia' && finalTransferRef
-            ? ` (Rastreo: ${finalTransferRef})`
-            : '';
+        paymentMethod === 'Mixto'
+          ? ` (Efec: ${formatCurrency(finalCashAmount)}, Tarj: ${formatCurrency(finalCardAmount)}, Transf: ${formatCurrency(finalTransferAmount)})`
+          : paymentMethod === 'Tarjeta' && finalCardRef
+            ? ` (Ref. tarjeta: ${finalCardRef})`
+            : paymentMethod === 'Transferencia' && finalTransferRef
+              ? ` (Rastreo: ${finalTransferRef})`
+              : '';
 
       await insertAuditLog(conn, {
         userUid: actor.id,
@@ -2107,11 +2225,11 @@ app.post(
         branchId,
         branchName,
         actionType: 'VENTA_REALIZADA',
-        description: `Venta folio ${assignedFolio} en ${branchName} por ${formatCurrency(total)} (${totalUnits} u., ${paymentMethod}${refText}${customer ? `, Cliente: ${customer.nombreCompleto}` : ''}).`,
+        description: `Venta folio ${assignedFolio} en ${branchName} por ${formatCurrency(totalNum)} (${totalUnits} u., ${paymentMethod}${refText}${customer ? `, Cliente: ${customer.nombreCompleto}` : ''}).`,
       });
 
       const [saleRows] = await conn.query('SELECT * FROM sales WHERE id = ?', [saleId]);
-      return mapSaleRow(saleRows[0], validatedItems);
+      return mapSaleRow(saleRows[0], insertedItems);
     });
 
     res.status(201).json(createdSale);
@@ -2134,6 +2252,12 @@ app.post(
       const sale = saleRows[0];
       if (sale.status === 'cancelada') {
         throw new HttpError(409, 'Esta venta ya fue cancelada previamente.');
+      }
+      if (sale.status === 'devuelta' || sale.status === 'devuelta_parcial') {
+        throw new HttpError(
+          409,
+          'No se puede cancelar una venta que ya tiene devoluciones registradas.'
+        );
       }
 
       const [itemRows] = await conn.query('SELECT * FROM sale_items WHERE sale_id = ?', [saleId]);
@@ -2180,6 +2304,331 @@ app.post(
     });
 
     res.status(204).end();
+  })
+);
+
+// -----------------------------------------------------------------------------
+// 9b. Devoluciones de Ventas (/api/sale-returns y /api/sales/:id/returns)
+// -----------------------------------------------------------------------------
+app.get(
+  '/api/sale-returns',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const branchId = req.query.branchId ? String(req.query.branchId) : null;
+    const saleId = req.query.saleId ? String(req.query.saleId) : null;
+    const limitCount = Math.min(5000, Math.max(1, Number(req.query.limit || 250)));
+
+    const conditions = [];
+    const params = [];
+    if (saleId) {
+      conditions.push('sale_id = ?');
+      params.push(saleId);
+    } else if (branchId) {
+      conditions.push('branch_id = ?');
+      params.push(branchId);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const [returnRows] = await pool.query(
+      `SELECT * FROM sale_returns ${whereClause} ORDER BY created_at DESC LIMIT ?`,
+      [...params, limitCount]
+    );
+    if (returnRows.length === 0) {
+      res.json([]);
+      return;
+    }
+
+    const returnIds = returnRows.map((r) => r.id);
+    const placeholders = returnIds.map(() => '?').join(',');
+    const [itemRows] = await pool.query(
+      `SELECT * FROM sale_return_items WHERE return_id IN (${placeholders}) ORDER BY id ASC`,
+      returnIds
+    );
+
+    const itemsByReturn = new Map();
+    for (const r of itemRows) {
+      let arr = itemsByReturn.get(r.return_id);
+      if (!arr) {
+        arr = [];
+        itemsByReturn.set(r.return_id, arr);
+      }
+      arr.push(mapSaleReturnItemRow(r));
+    }
+
+    res.json(returnRows.map((row) => mapSaleReturnRow(row, itemsByReturn.get(row.id) || [])));
+  })
+);
+
+app.post(
+  '/api/sales/:id/returns',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const saleId = req.params.id;
+    const { refundMethod = 'Efectivo', reason = '', items = [] } = req.body || {};
+    const actor = resolveActor(req, req.body?.actor);
+    const cleanReason = truncateStr(reason, 300);
+
+    if (!cleanReason) {
+      throw new HttpError(400, 'El motivo de la devolución es obligatorio.');
+    }
+    if (!['Efectivo', 'Tarjeta', 'Transferencia'].includes(refundMethod)) {
+      throw new HttpError(400, 'Método de reembolso inválido.');
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new HttpError(400, 'Debes seleccionar al menos un artículo para devolver.');
+    }
+
+    const createdReturn = await withTransaction(async (conn) => {
+      const [saleRows] = await conn.query('SELECT * FROM sales WHERE id = ? FOR UPDATE', [
+        saleId,
+      ]);
+      if (saleRows.length === 0) throw new HttpError(404, 'La venta seleccionada ya no existe.');
+      const sale = saleRows[0];
+      if (sale.status === 'cancelada') {
+        throw new HttpError(409, 'No se puede devolver una venta que ya fue cancelada.');
+      }
+      if (sale.status === 'devuelta') {
+        throw new HttpError(409, 'Esta venta ya fue devuelta en su totalidad.');
+      }
+
+      const [saleItemRows] = await conn.query(
+        'SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id ASC FOR UPDATE',
+        [saleId]
+      );
+      if (saleItemRows.length === 0) {
+        throw new HttpError(400, 'La venta no contiene artículos registrados.');
+      }
+
+      const [priorReturnRows] = await conn.query(
+        'SELECT id, total_refund FROM sale_returns WHERE sale_id = ? FOR UPDATE',
+        [saleId]
+      );
+
+      let priorReturnItemRows = [];
+      if (priorReturnRows.length > 0) {
+        const retIds = priorReturnRows.map((r) => r.id);
+        const ph = retIds.map(() => '?').join(',');
+        const [riRows] = await conn.query(
+          `SELECT * FROM sale_return_items WHERE return_id IN (${ph})`,
+          retIds
+        );
+        priorReturnItemRows = riRows;
+      }
+
+      const returnedQtyByIndex = new Map();
+      for (let i = 0; i < saleItemRows.length; i++) {
+        returnedQtyByIndex.set(i, 0);
+      }
+      for (const ri of priorReturnItemRows) {
+        let matchedIdx = -1;
+        if (ri.sale_item_id !== null && ri.sale_item_id !== undefined) {
+          matchedIdx = saleItemRows.findIndex((si) => String(si.id) === String(ri.sale_item_id));
+        }
+        if (matchedIdx < 0 && Number.isInteger(ri.item_index) && ri.item_index >= 0 && ri.item_index < saleItemRows.length) {
+          matchedIdx = ri.item_index;
+        }
+        if (matchedIdx < 0 && ri.product_id) {
+          matchedIdx = saleItemRows.findIndex((si) => si.product_id === ri.product_id);
+        }
+        if (matchedIdx >= 0) {
+          returnedQtyByIndex.set(
+            matchedIdx,
+            (returnedQtyByIndex.get(matchedIdx) || 0) + Number(ri.quantity || 0)
+          );
+        }
+      }
+
+      const saleSubtotal = Number(sale.subtotal || 0);
+      const saleTotal = Number(sale.total || 0);
+      const discountRatio =
+        Number(sale.discount_amount || 0) > 0 && saleSubtotal > 0 ? saleTotal / saleSubtotal : 1;
+
+      const requestedQtyByIndex = new Map();
+      for (const reqItem of items) {
+        const qty = Math.floor(Number(reqItem.quantity) || 0);
+        if (qty <= 0) continue;
+
+        let idx = -1;
+        if (reqItem.saleItemId !== undefined && reqItem.saleItemId !== null) {
+          idx = saleItemRows.findIndex((si) => String(si.id) === String(reqItem.saleItemId));
+        }
+        if (
+          idx < 0 &&
+          typeof reqItem.itemIndex === 'number' &&
+          reqItem.itemIndex >= 0 &&
+          reqItem.itemIndex < saleItemRows.length
+        ) {
+          idx = reqItem.itemIndex;
+        }
+        if (idx < 0 && reqItem.productId) {
+          idx = saleItemRows.findIndex((si) => si.product_id === reqItem.productId);
+        }
+        if (idx < 0) {
+          throw new HttpError(400, 'Uno de los artículos a devolver no pertenece a la venta.');
+        }
+        requestedQtyByIndex.set(idx, (requestedQtyByIndex.get(idx) || 0) + qty);
+      }
+
+      if (requestedQtyByIndex.size === 0) {
+        throw new HttpError(400, 'Debes indicar al menos 1 unidad para devolver.');
+      }
+
+      const validatedReturnItems = [];
+      let rawRefundSum = 0;
+
+      for (const [idx, qty] of requestedQtyByIndex.entries()) {
+        const si = saleItemRows[idx];
+        const alreadyReturned = returnedQtyByIndex.get(idx) || 0;
+        const maxReturnable = Math.max(0, Number(si.quantity) - alreadyReturned);
+        if (qty > maxReturnable) {
+          throw new HttpError(
+            409,
+            `Cantidad inválida para "${si.name}": solo quedan ${maxReturnable} unidad(es) disponibles para devolución.`
+          );
+        }
+
+        const effectiveUnitPrice = Number((Number(si.unit_price || 0) * discountRatio).toFixed(2));
+        const lineTotal = Number((effectiveUnitPrice * qty).toFixed(2));
+        rawRefundSum += lineTotal;
+
+        validatedReturnItems.push({
+          saleItemId: si.id,
+          itemIndex: idx,
+          productId: si.product_id || '',
+          sku: si.sku,
+          name: si.name,
+          size: si.size,
+          color: si.color,
+          unitPrice: effectiveUnitPrice,
+          quantity: qty,
+          lineTotal,
+        });
+      }
+
+      let allItemsReturned = true;
+      for (let i = 0; i < saleItemRows.length; i++) {
+        const si = saleItemRows[i];
+        const nextReturned = (returnedQtyByIndex.get(i) || 0) + (requestedQtyByIndex.get(i) || 0);
+        if (nextReturned < Number(si.quantity)) {
+          allItemsReturned = false;
+          break;
+        }
+      }
+
+      const alreadyRefundedTotal = priorReturnRows.reduce(
+        (sum, r) => sum + Number(r.total_refund || 0),
+        0
+      );
+      const maxRemainingRefund = Number(Math.max(0, saleTotal - alreadyRefundedTotal).toFixed(2));
+      const totalRefund = allItemsReturned
+        ? maxRemainingRefund
+        : Math.min(maxRemainingRefund, Number(rawRefundSum.toFixed(2)));
+
+      if (totalRefund <= 0) {
+        throw new HttpError(400, 'El importe calculado a reembolsar debe ser mayor a $0.00.');
+      }
+
+      const counterKey = `return_${sale.branch_id}`;
+      const [counterRows] = await conn.query(
+        'SELECT last_sequence FROM folio_counters WHERE counter_key = ? FOR UPDATE',
+        [counterKey]
+      );
+      const nextSequence = (Number(counterRows[0]?.last_sequence) || 0) + 1;
+      const returnFolio = formatSaleReturnFolio(sale.branch_id, nextSequence);
+
+      await conn.query(
+        `INSERT INTO folio_counters (counter_key, branch_id, last_sequence)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE last_sequence = VALUES(last_sequence), updated_at = CURRENT_TIMESTAMP(3)`,
+        [counterKey, sale.branch_id, nextSequence]
+      );
+
+      // Reintegrar stock en la sucursal de la venta
+      for (const item of validatedReturnItems) {
+        if (!item.productId) continue;
+        const [invRows] = await conn.query(
+          'SELECT quantity FROM branch_inventory WHERE product_id = ? AND branch_id = ? FOR UPDATE',
+          [item.productId, sale.branch_id]
+        );
+        const currentQty = invRows.length > 0 ? Number(invRows[0].quantity) : 0;
+        await conn.query(
+          `INSERT INTO branch_inventory (product_id, branch_id, quantity)
+           VALUES (?, ?, ?)
+           ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), updated_at = CURRENT_TIMESTAMP(3)`,
+          [item.productId, sale.branch_id, currentQty + item.quantity]
+        );
+      }
+
+      const returnId = generateId('dev');
+      await conn.query(
+        `INSERT INTO sale_returns (
+          id, folio, sale_id, sale_folio, branch_id, branch_name,
+          processed_by_uid, processed_by_name, processed_by_usuario,
+          refund_method, total_refund, reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          returnId,
+          returnFolio,
+          sale.id,
+          sale.folio,
+          sale.branch_id,
+          sale.branch_name,
+          actor.id,
+          truncateStr(actor.nombreCompleto, 120),
+          truncateStr(actor.usuario, 64),
+          refundMethod,
+          totalRefund,
+          cleanReason,
+        ]
+      );
+
+      for (const item of validatedReturnItems) {
+        await conn.query(
+          `INSERT INTO sale_return_items (
+            return_id, sale_item_id, item_index, product_id, sku, name, size, color, unit_price, quantity, line_total
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            returnId,
+            item.saleItemId || null,
+            item.itemIndex,
+            item.productId || null,
+            item.sku,
+            item.name,
+            item.size,
+            item.color,
+            item.unitPrice,
+            item.quantity,
+            item.lineTotal,
+          ]
+        );
+      }
+
+      const nextStatus = allItemsReturned ? 'devuelta' : 'devuelta_parcial';
+      await conn.query(
+        `UPDATE sales SET status = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?`,
+        [nextStatus, sale.id]
+      );
+
+      const totalUnits = validatedReturnItems.reduce((sum, it) => sum + it.quantity, 0);
+      await insertAuditLog(conn, {
+        userUid: actor.id,
+        userName: actor.nombreCompleto,
+        userUsuario: actor.usuario,
+        branchId: sale.branch_id,
+        branchName: sale.branch_name,
+        actionType: 'DEVOLUCION_VENTA',
+        description: `Devolución ${returnFolio} sobre ticket ${sale.folio} por ${formatCurrency(totalRefund)} (${totalUnits} u. reintegradas a ${sale.branch_name}, reembolso: ${refundMethod}). Motivo: ${cleanReason}`,
+      });
+
+      const [retRows] = await conn.query('SELECT * FROM sale_returns WHERE id = ?', [returnId]);
+      const [retItemRows] = await conn.query(
+        'SELECT * FROM sale_return_items WHERE return_id = ? ORDER BY id ASC',
+        [returnId]
+      );
+      return mapSaleReturnRow(retRows[0], retItemRows.map(mapSaleReturnItemRow));
+    });
+
+    res.status(201).json(createdReturn);
   })
 );
 
@@ -2801,6 +3250,11 @@ const closeCashClosureHandler = asyncHandler(async (req, res) => {
         layaway_card = ?,
         layaway_transfer = ?,
         layaway_total = ?,
+        returns_count = ?,
+        returns_cash = ?,
+        returns_card = ?,
+        returns_transfer = ?,
+        returns_total = ?,
         expected_cash_total = ?,
         total_card = ?,
         total_transfer = ?,
@@ -2824,6 +3278,11 @@ const closeCashClosureHandler = asyncHandler(async (req, res) => {
         Number(summary?.layawayCard || 0),
         Number(summary?.layawayTransfer || 0),
         Number(summary?.layawayTotal || 0),
+        Number(summary?.returnsCount || 0),
+        Number(summary?.returnsCash || 0),
+        Number(summary?.returnsCard || 0),
+        Number(summary?.returnsTransfer || 0),
+        Number(summary?.returnsTotal || 0),
         Number(summary?.expectedCashTotal || 0),
         Number(summary?.totalCard || 0),
         Number(summary?.totalTransfer || 0),
