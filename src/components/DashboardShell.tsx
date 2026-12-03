@@ -379,6 +379,7 @@ export function DashboardShell() {
             <AdminDashboardView
               products={products}
               loadingProducts={loadingProducts}
+              customers={customers}
               onNavigate={(tab) => setActiveTab(tab)}
             />
           )}

@@ -1890,7 +1890,7 @@ app.get(
   asyncHandler(async (req, res) => {
     const branchId = req.query.branchId ? String(req.query.branchId) : null;
     const customerId = req.query.customerId ? String(req.query.customerId) : null;
-    const limitCount = Math.min(500, Math.max(1, Number(req.query.limit || 250)));
+    const limitCount = Math.min(5000, Math.max(1, Number(req.query.limit || 250)));
 
     const conditions = [];
     const params = [];
@@ -2192,7 +2192,7 @@ app.get(
   asyncHandler(async (req, res) => {
     const branchId = req.query.branchId ? String(req.query.branchId) : null;
     const customerId = req.query.customerId ? String(req.query.customerId) : null;
-    const limitCount = Math.min(500, Math.max(1, Number(req.query.limit || 300)));
+    const limitCount = Math.min(5000, Math.max(1, Number(req.query.limit || 300)));
 
     const conditions = [];
     const params = [];

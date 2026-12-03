@@ -274,4 +274,72 @@
     page-break-after: auto !important;
     break-after: auto !important;
   }
+
+  /* Executive & Operational Reports Print / PDF Layout */
+  .report-print-overlay {
+    position: static !important;
+    inset: auto !important;
+    background: transparent !important;
+    backdrop-filter: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    display: block !important;
+  }
+
+  .report-print-shell {
+    border: none !important;
+    box-shadow: none !important;
+    width: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+    border-radius: 0 !important;
+  }
+
+  .report-print-scroll {
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .report-print-sheet {
+    page: reportLetter;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+
+  .report-print-sheet * {
+    background-color: transparent !important;
+    color: #111827 !important;
+    border-color: #d4d4d8 !important;
+  }
+
+  .report-print-sheet thead th {
+    background-color: #f5f5f4 !important;
+  }
+
+  .report-print-sheet table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    font-size: 9.5px !important;
+  }
+
+  .report-print-sheet thead {
+    display: table-header-group !important;
+  }
+
+  .report-print-sheet tr,
+  .report-print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+}
+
+@page reportLetter {
+  size: letter landscape;
+  margin: 10mm;
 }

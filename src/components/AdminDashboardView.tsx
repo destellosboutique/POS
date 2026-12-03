@@ -7,17 +7,20 @@ import {
   Building2,
   CheckCircle2,
   ClipboardList,
+  FileSpreadsheet,
   Package,
   ShoppingBag,
 } from 'lucide-react';
 import { layawayService, salesService } from '../services/dataProvider';
 import { formatCurrency, formatDateInputValue, formatDateTime } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
-import type { BranchId, Layaway, Product, Sale } from '../types/boutique';
+import { ReportGeneratorModal } from './ReportGeneratorModal';
+import type { BranchId, Customer, Layaway, Product, Sale } from '../types/boutique';
 
 interface AdminDashboardViewProps {
   products: Product[];
   loadingProducts: boolean;
+  customers?: Customer[];
   onNavigate: (
     tab: 'pos' | 'layaways' | 'catalog_branches' | 'inventory' | 'settings'
   ) => void;
@@ -34,6 +37,7 @@ function getLocalTodayString(): string {
 export function AdminDashboardView({
   products,
   loadingProducts,
+  customers = [],
   onNavigate,
 }: AdminDashboardViewProps) {
   const { profile, branding, branchList, branchIds, operatingScope, getBranchName } = useAuth();
@@ -42,6 +46,7 @@ export function AdminDashboardView({
   const [loadingSales, setLoadingSales] = useState(true);
   const [layaways, setLayaways] = useState<Layaway[]>([]);
   const [loadingLayaways, setLoadingLayaways] = useState(true);
+  const [showReportModal, setShowReportModal] = useState(false);
 
   const isAdmin = profile?.rol === 'admin';
 
@@ -54,7 +59,7 @@ export function AdminDashboardView({
 
     setLoadingSales(true);
     const unsub = salesService.subscribeSales(
-      { limitCount: 500 },
+      { limitCount: 2000 },
       (list) => {
         setSales(list);
         setLoadingSales(false);
@@ -77,7 +82,7 @@ export function AdminDashboardView({
 
     setLoadingLayaways(true);
     const unsub = layawayService.subscribeLayaways(
-      { limitCount: 500 },
+      { limitCount: 2000 },
       (list) => {
         setLayaways(list);
         setLoadingLayaways(false);
@@ -259,59 +264,68 @@ export function AdminDashboardView({
   const loadingAny = loadingProducts || loadingSales || loadingLayaways;
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold text-stone-900 dark:text-zinc-100 tracking-tight">
-            Dashboard Administrativo
-          </h1>
-          <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
-            {companyName} · Alcance activo:{' '}
-            <span className="font-medium text-stone-900 dark:text-zinc-200">
-              {scopeBranchId ? getBranchName(scopeBranchId) : 'General (Todas las sucursales)'}
-            </span>{' '}
-            · Fecha:{' '}
-            <span className="font-mono-tabular">{todayStr}</span>
-          </p>
-        </div>
+    <>
+      <div className={showReportModal ? 'space-y-6 no-print' : 'space-y-6'}>
+        {/* Header */}
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div>
+            <h1 className="text-2xl font-semibold text-stone-900 dark:text-zinc-100 tracking-tight">
+              Dashboard Administrativo
+            </h1>
+            <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
+              {companyName} · Alcance activo:{' '}
+              <span className="font-medium text-stone-900 dark:text-zinc-200">
+                {scopeBranchId ? getBranchName(scopeBranchId) : 'General (Todas las sucursales)'}
+              </span>{' '}
+              · Fecha:{' '}
+              <span className="font-mono-tabular">{todayStr}</span>
+            </p>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => onNavigate('pos')}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <ShoppingBag className="w-3.5 h-3.5" />
-            <span>Punto de Venta</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('layaways')}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <BookmarkCheck className="w-3.5 h-3.5" />
-            <span>Apartados</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('inventory')}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Package className="w-3.5 h-3.5" />
-            <span>Inventario</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('settings')}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <ClipboardList className="w-3.5 h-3.5" />
-            <span>Logs</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowReportModal(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-700 text-white hover:bg-amber-800 dark:bg-amber-500 dark:text-zinc-950 dark:hover:bg-amber-400 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Generar Reporte</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('pos')}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <ShoppingBag className="w-3.5 h-3.5" />
+              <span>Punto de Venta</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('layaways')}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <BookmarkCheck className="w-3.5 h-3.5" />
+              <span>Apartados</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('inventory')}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Package className="w-3.5 h-3.5" />
+              <span>Inventario</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('settings')}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <ClipboardList className="w-3.5 h-3.5" />
+              <span>Logs</span>
+            </button>
+          </div>
         </div>
-      </div>
 
       {/* 6 Primary KPI Metrics */}
       <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -610,6 +624,20 @@ export function AdminDashboardView({
           )}
         </section>
       </div>
-    </div>
+      </div>
+
+      {showReportModal && (
+        <ReportGeneratorModal
+          products={products}
+          sales={sales}
+          layaways={layaways}
+          customers={customers}
+          branches={branchList}
+          branding={branding}
+          operatingScope={operatingScope}
+          onClose={() => setShowReportModal(false)}
+        />
+      )}
+    </>
   );
 }

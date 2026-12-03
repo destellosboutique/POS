@@ -406,7 +406,7 @@ service cloud.firestore {
 
     match /sales/{saleId} {
       allow get: if isValidId(saleId);
-      allow list: if request.query.limit <= 500;
+      allow list: if request.query.limit <= 5000;
       allow create: if isValidId(saleId)
         && isValidSale(incoming())
         && (!('status' in incoming().keys()) || incoming().status == 'completada')
@@ -446,7 +446,7 @@ service cloud.firestore {
 
     match /layaways/{layawayId} {
       allow get: if isValidId(layawayId);
-      allow list: if request.query.limit <= 500;
+      allow list: if request.query.limit <= 5000;
       allow create: if isValidId(layawayId)
         && isValidLayaway(incoming())
         && incoming().id == layawayId
