@@ -12,6 +12,7 @@ interface DatePickerInputProps {
   maxYear?: number;
   size?: 'sm' | 'md';
   align?: 'left' | 'right';
+  invalid?: boolean;
   className?: string;
 }
 
@@ -119,6 +120,7 @@ export function DatePickerInput({
   maxYear = new Date().getFullYear() + 5,
   size = 'md',
   align = 'left',
+  invalid = false,
   className = '',
 }: DatePickerInputProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -231,9 +233,14 @@ export function DatePickerInput({
           aria-label={ariaLabel || placeholder}
           aria-expanded={open}
           aria-haspopup="dialog"
-          className={`w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 ${triggerClasses} pl-9 ${
+          aria-invalid={invalid || undefined}
+          className={`w-full rounded-lg border ${
+            invalid
+              ? 'border-red-400 dark:border-red-700 focus:ring-red-500/40 hover:border-red-500 dark:hover:border-red-600'
+              : 'border-stone-300 dark:border-zinc-700 focus:ring-amber-600/40 hover:border-stone-400 dark:hover:border-zinc-600'
+          } bg-white dark:bg-zinc-950 ${triggerClasses} pl-9 ${
             allowClear && value ? 'pr-8' : 'pr-3'
-          } text-left flex items-center justify-between gap-2 focus:outline-none focus:ring-2 focus:ring-amber-600/40 transition-colors cursor-pointer hover:border-stone-400 dark:hover:border-zinc-600`}
+          } text-left flex items-center justify-between gap-2 focus:outline-none focus:ring-2 transition-colors cursor-pointer`}
         >
           <Calendar className="w-3.5 h-3.5 text-stone-400 dark:text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <span
