@@ -22,7 +22,14 @@ interface AdminDashboardViewProps {
   loadingProducts: boolean;
   customers?: Customer[];
   onNavigate: (
-    tab: 'pos' | 'layaways' | 'catalog_branches' | 'inventory' | 'settings'
+    tab:
+      | 'pos'
+      | 'layaways'
+      | 'catalog_branches'
+      | 'inventory'
+      | 'promotions'
+      | 'audits'
+      | 'settings'
   ) => void;
 }
 

@@ -287,13 +287,63 @@
             "APARTADO_CANCELADO",
             "APERTURA_CAJA",
             "CIERRE_CAJA",
-            "DEVOLUCION_VENTA"
+            "DEVOLUCION_VENTA",
+            "AUDITORIA_INVENTARIO",
+            "PROMOCION_CREADA",
+            "PROMOCION_EDITADA",
+            "PROMOCION_ELIMINADA"
           ]
         },
         "description": { "type": "string", "minLength": 1, "maxLength": 600 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userUid", "userName", "userUsuario", "branchId", "branchName", "actionType", "description", "createdAt"]
+    },
+    "InventoryAudit": {
+      "title": "InventoryAudit",
+      "description": "Acta histórica de auditoría física de inventario con conteo, diferencias y ajuste opcional de existencias por sucursal.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "folio": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "branchId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "branchName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "categoryFilter": { "type": "string", "maxLength": 64 },
+        "brandFilter": { "type": "string", "maxLength": 64 },
+        "auditedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "auditedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "auditedByUsuario": { "type": "string", "maxLength": 64 },
+        "totalProducts": { "type": "integer" },
+        "totalSystemUnits": { "type": "integer" },
+        "totalCountedUnits": { "type": "integer" },
+        "discrepancyCount": { "type": "integer" },
+        "appliedAdjustment": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "items": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "folio", "branchId", "branchName", "categoryFilter", "brandFilter", "auditedByUid", "auditedByName", "totalProducts", "totalSystemUnits", "totalCountedUnits", "discrepancyCount", "appliedAdjustment", "notes", "items", "createdAt"]
+    },
+    "Promotion": {
+      "title": "Promotion",
+      "description": "Paquetes promocionales con artículos de regalo ($0.00) o precio fijo de paquete.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 400 },
+        "benefitType": { "type": "string", "enum": ["gift_items", "package_price"] },
+        "packagePrice": { "type": "number" },
+        "startDate": { "type": "string", "maxLength": 20 },
+        "endDate": { "type": "string", "maxLength": 20 },
+        "active": { "type": "boolean" },
+        "items": { "type": "array" },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "description", "benefitType", "active", "items", "createdByUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -340,6 +390,14 @@
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Bitácora inmutable de auditoría de eventos críticos del sistema."
+    },
+    "/inventory_audits/{auditId}": {
+      "schema": { "$ref": "#/entities/InventoryAudit" },
+      "description": "Actas inmutables de auditoría física de inventario por sucursal."
+    },
+    "/promotions/{promotionId}": {
+      "schema": { "$ref": "#/entities/Promotion" },
+      "description": "Catálogo de paquetes promocionales aplicables en POS y apartados."
     }
   }
 }

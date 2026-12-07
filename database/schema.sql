@@ -187,6 +187,55 @@ CREATE TABLE IF NOT EXISTS folio_counters (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
+-- 8b. Paquetes y Promociones (promotions)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS promotions (
+  id VARCHAR(64) NOT NULL,
+  name VARCHAR(120) NOT NULL,
+  description VARCHAR(400) NOT NULL DEFAULT '',
+  benefit_type VARCHAR(24) NOT NULL DEFAULT 'gift_items',
+  package_price DECIMAL(12, 2) NULL,
+  start_date VARCHAR(20) NULL,
+  end_date VARCHAR(20) NULL,
+  active TINYINT(1) NOT NULL DEFAULT 1,
+  created_by_uid VARCHAR(64) NULL,
+  created_by_name VARCHAR(120) NOT NULL DEFAULT '',
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  INDEX idx_promotions_active_created (active, created_at),
+  CONSTRAINT chk_promotions_benefit_type CHECK (benefit_type IN ('gift_items', 'package_price')),
+  CONSTRAINT chk_promotions_package_price CHECK (package_price IS NULL OR package_price >= 0),
+  CONSTRAINT fk_promotions_created_by FOREIGN KEY (created_by_uid)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- 8c. Artículos / Categorías Incluidas en Promociones (promotion_items)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS promotion_items (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  promotion_id VARCHAR(64) NOT NULL,
+  match_type VARCHAR(16) NOT NULL DEFAULT 'product',
+  product_id VARCHAR(64) NULL,
+  sku VARCHAR(64) NOT NULL DEFAULT '',
+  product_name VARCHAR(140) NOT NULL DEFAULT '',
+  category VARCHAR(64) NOT NULL DEFAULT '',
+  quantity INT NOT NULL DEFAULT 1,
+  is_gift TINYINT(1) NOT NULL DEFAULT 0,
+  sort_order INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  INDEX idx_promotion_items_promotion_id (promotion_id),
+  INDEX idx_promotion_items_product_id (product_id),
+  CONSTRAINT chk_promotion_items_match_type CHECK (match_type IN ('product', 'category')),
+  CONSTRAINT chk_promotion_items_qty CHECK (quantity > 0),
+  CONSTRAINT fk_promotion_items_promotion FOREIGN KEY (promotion_id)
+    REFERENCES promotions (id) ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT fk_promotion_items_product FOREIGN KEY (product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
 -- 9. Ventas Directas POS (sales)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS sales (
@@ -259,19 +308,26 @@ CREATE TABLE IF NOT EXISTS sale_items (
   size VARCHAR(32) NOT NULL DEFAULT 'Única',
   color VARCHAR(48) NOT NULL DEFAULT '',
   unit_price DECIMAL(12, 2) NOT NULL,
+  original_price DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  is_promo TINYINT(1) NOT NULL DEFAULT 0,
+  promotion_id VARCHAR(64) NULL,
   quantity INT NOT NULL,
   line_total DECIMAL(12, 2) NOT NULL,
   PRIMARY KEY (id),
   INDEX idx_sale_items_sale_id (sale_id),
   INDEX idx_sale_items_product_id (product_id),
   INDEX idx_sale_items_sku (sku),
+  INDEX idx_sale_items_promotion_id (promotion_id),
   CONSTRAINT chk_sale_items_unit_price CHECK (unit_price >= 0),
+  CONSTRAINT chk_sale_items_original_price CHECK (original_price >= 0),
   CONSTRAINT chk_sale_items_qty CHECK (quantity > 0),
   CONSTRAINT chk_sale_items_line_total CHECK (line_total >= 0),
   CONSTRAINT fk_sale_items_sale FOREIGN KEY (sale_id)
     REFERENCES sales (id) ON UPDATE CASCADE ON DELETE CASCADE,
   CONSTRAINT fk_sale_items_product FOREIGN KEY (product_id)
-    REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_sale_items_promotion FOREIGN KEY (promotion_id)
+    REFERENCES promotions (id) ON UPDATE CASCADE ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
@@ -402,19 +458,26 @@ CREATE TABLE IF NOT EXISTS layaway_items (
   size VARCHAR(32) NOT NULL DEFAULT 'Única',
   color VARCHAR(48) NOT NULL DEFAULT '',
   unit_price DECIMAL(12, 2) NOT NULL,
+  original_price DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  is_promo TINYINT(1) NOT NULL DEFAULT 0,
+  promotion_id VARCHAR(64) NULL,
   quantity INT NOT NULL,
   line_total DECIMAL(12, 2) NOT NULL,
   PRIMARY KEY (id),
   INDEX idx_layaway_items_layaway_id (layaway_id),
   INDEX idx_layaway_items_product_id (product_id),
   INDEX idx_layaway_items_sku (sku),
+  INDEX idx_layaway_items_promotion_id (promotion_id),
   CONSTRAINT chk_layaway_items_unit_price CHECK (unit_price >= 0),
+  CONSTRAINT chk_layaway_items_original_price CHECK (original_price >= 0),
   CONSTRAINT chk_layaway_items_qty CHECK (quantity > 0),
   CONSTRAINT chk_layaway_items_line_total CHECK (line_total >= 0),
   CONSTRAINT fk_layaway_items_layaway FOREIGN KEY (layaway_id)
     REFERENCES layaways (id) ON UPDATE CASCADE ON DELETE CASCADE,
   CONSTRAINT fk_layaway_items_product FOREIGN KEY (product_id)
-    REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_layaway_items_promotion FOREIGN KEY (promotion_id)
+    REFERENCES promotions (id) ON UPDATE CASCADE ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
@@ -537,3 +600,65 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   CONSTRAINT fk_audit_logs_user FOREIGN KEY (user_uid)
     REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- 16. Auditorías Físicas de Inventario (inventory_audits)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS inventory_audits (
+  id VARCHAR(64) NOT NULL,
+  folio VARCHAR(48) NOT NULL,
+  branch_id VARCHAR(64) NOT NULL,
+  branch_name VARCHAR(80) NOT NULL,
+  category_filter VARCHAR(64) NOT NULL DEFAULT 'Todas',
+  brand_filter VARCHAR(64) NOT NULL DEFAULT 'Todas',
+  audited_by_uid VARCHAR(64) NULL,
+  audited_by_name VARCHAR(120) NOT NULL,
+  audited_by_usuario VARCHAR(64) NOT NULL DEFAULT '',
+  total_products INT NOT NULL DEFAULT 0,
+  total_system_units INT NOT NULL DEFAULT 0,
+  total_counted_units INT NOT NULL DEFAULT 0,
+  discrepancy_count INT NOT NULL DEFAULT 0,
+  applied_adjustment TINYINT(1) NOT NULL DEFAULT 0,
+  notes VARCHAR(500) NOT NULL DEFAULT '',
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_inventory_audits_folio (folio),
+  INDEX idx_inventory_audits_branch_created (branch_id, created_at),
+  CONSTRAINT chk_inv_audits_total_products CHECK (total_products >= 0),
+  CONSTRAINT chk_inv_audits_system_units CHECK (total_system_units >= 0),
+  CONSTRAINT chk_inv_audits_counted_units CHECK (total_counted_units >= 0),
+  CONSTRAINT chk_inv_audits_discrepancy CHECK (discrepancy_count >= 0),
+  CONSTRAINT fk_inv_audits_branch FOREIGN KEY (branch_id)
+    REFERENCES branches (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_inv_audits_user FOREIGN KEY (audited_by_uid)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- 17. Detalle de Conteo por Producto en Auditoría (inventory_audit_items)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS inventory_audit_items (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  audit_id VARCHAR(64) NOT NULL,
+  product_id VARCHAR(64) NULL,
+  sku VARCHAR(64) NOT NULL,
+  name VARCHAR(140) NOT NULL,
+  category VARCHAR(64) NOT NULL DEFAULT '',
+  brand VARCHAR(64) NOT NULL DEFAULT '',
+  size VARCHAR(32) NOT NULL DEFAULT 'Única',
+  color VARCHAR(48) NOT NULL DEFAULT '',
+  system_qty INT NOT NULL DEFAULT 0,
+  counted_qty INT NOT NULL DEFAULT 0,
+  difference INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  INDEX idx_inv_audit_items_audit_id (audit_id),
+  INDEX idx_inv_audit_items_product_id (product_id),
+  INDEX idx_inv_audit_items_sku (sku),
+  CONSTRAINT chk_inv_audit_items_system CHECK (system_qty >= 0),
+  CONSTRAINT chk_inv_audit_items_counted CHECK (counted_qty >= 0),
+  CONSTRAINT fk_inv_audit_items_audit FOREIGN KEY (audit_id)
+    REFERENCES inventory_audits (id) ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT fk_inv_audit_items_product FOREIGN KEY (product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+

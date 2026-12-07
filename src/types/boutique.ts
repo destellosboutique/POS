@@ -51,7 +51,11 @@ export type ActionType =
   | 'APARTADO_CANCELADO'
   | 'APERTURA_CAJA'
   | 'CIERRE_CAJA'
-  | 'DEVOLUCION_VENTA';
+  | 'DEVOLUCION_VENTA'
+  | 'AUDITORIA_INVENTARIO'
+  | 'PROMOCION_CREADA'
+  | 'PROMOCION_EDITADA'
+  | 'PROMOCION_ELIMINADA';
 
 export const ACTION_TYPE_LABELS: Record<ActionType, string> = {
   INICIO_SESION: 'Inicio de sesión',
@@ -80,6 +84,10 @@ export const ACTION_TYPE_LABELS: Record<ActionType, string> = {
   APERTURA_CAJA: 'Apertura de caja',
   CIERRE_CAJA: 'Cierre / Corte de caja',
   DEVOLUCION_VENTA: 'Devolución de venta',
+  AUDITORIA_INVENTARIO: 'Auditoría física de inventario',
+  PROMOCION_CREADA: 'Creación de promoción',
+  PROMOCION_EDITADA: 'Edición de promoción',
+  PROMOCION_ELIMINADA: 'Eliminación de promoción',
 };
 
 export interface UserPermissions {
@@ -230,8 +238,41 @@ export interface SaleItem {
   size: string;
   color: string;
   unitPrice: number;
+  originalPrice?: number;
+  isPromo?: boolean;
+  promotionId?: string;
   quantity: number;
   lineTotal: number;
+}
+
+export type PromotionBenefitType = 'gift_items' | 'package_price';
+export type PromotionMatchType = 'product' | 'category';
+
+export interface PromotionItem {
+  id?: number | string;
+  matchType: PromotionMatchType;
+  productId?: string;
+  sku?: string;
+  productName?: string;
+  category?: string;
+  quantity: number;
+  isGift: boolean;
+}
+
+export interface Promotion {
+  id: string;
+  name: string;
+  description: string;
+  benefitType: PromotionBenefitType;
+  packagePrice?: number;
+  startDate?: string;
+  endDate?: string;
+  active: boolean;
+  items: PromotionItem[];
+  createdByUid: string;
+  createdByName?: string;
+  createdAt?: AppTimestamp;
+  updatedAt?: AppTimestamp;
 }
 
 export type DiscountType = 'none' | 'fixed' | 'percent';
@@ -458,6 +499,40 @@ export interface CashRegisterShift {
   observations?: string;
 }
 
+export interface InventoryAuditItem {
+  id?: number | string;
+  productId: string;
+  sku: string;
+  name: string;
+  category: string;
+  brand: string;
+  size: string;
+  color: string;
+  systemQty: number;
+  countedQty: number;
+  difference: number;
+}
+
+export interface InventoryAudit {
+  id: string;
+  folio: string;
+  branchId: BranchId;
+  branchName: string;
+  categoryFilter: string;
+  brandFilter: string;
+  auditedByUid: string;
+  auditedByName: string;
+  auditedByUsuario?: string;
+  totalProducts: number;
+  totalSystemUnits: number;
+  totalCountedUnits: number;
+  discrepancyCount: number;
+  appliedAdjustment: boolean;
+  notes: string;
+  items: InventoryAuditItem[];
+  createdAt?: AppTimestamp;
+}
+
 export interface AuditLog {
   id: string;
   userUid: string;
@@ -517,4 +592,7 @@ export const FIELD_LIMITS = {
   CANCEL_REASON_MAX: 300,
   RETURN_REASON_MAX: 300,
   OBSERVATIONS_MAX: 500,
+  PROMO_NAME_MAX: 120,
+  PROMO_DESC_MAX: 400,
+  DATE_STR_MAX: 20,
 } as const;

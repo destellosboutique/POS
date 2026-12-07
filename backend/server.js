@@ -142,6 +142,12 @@ function formatSaleReturnFolio(branchId, sequence) {
   return `DEV-${prefix}-${padded}`;
 }
 
+function formatInventoryAuditFolio(branchId, sequence) {
+  const prefix = getBranchFolioPrefix(branchId);
+  const padded = String(Math.max(1, Math.floor(sequence))).padStart(5, '0');
+  return `AUD-${prefix}-${padded}`;
+}
+
 function mapUserRow(row, { exposePinHash = false } = {}) {
   return {
     id: row.id,
@@ -209,6 +215,14 @@ function mapCustomerRow(row) {
 }
 
 function mapSaleItemRow(row) {
+  const unitPrice = Number(row.unit_price || 0);
+  const isPromo = Boolean(row.is_promo);
+  const originalPrice =
+    row.original_price !== undefined &&
+    row.original_price !== null &&
+    Number(row.original_price) > 0
+      ? Number(row.original_price)
+      : unitPrice;
   return {
     id: row.id !== undefined && row.id !== null ? row.id : undefined,
     productId: row.product_id || '',
@@ -216,9 +230,84 @@ function mapSaleItemRow(row) {
     name: row.name,
     size: row.size,
     color: row.color,
-    unitPrice: Number(row.unit_price || 0),
+    unitPrice,
+    originalPrice,
+    isPromo,
+    promotionId: row.promotion_id || undefined,
     quantity: Number(row.quantity || 0),
     lineTotal: Number(row.line_total || 0),
+  };
+}
+
+function mapPromotionItemRow(row) {
+  return {
+    id: row.id !== undefined && row.id !== null ? row.id : undefined,
+    matchType: row.match_type === 'category' ? 'category' : 'product',
+    productId: row.product_id || undefined,
+    sku: row.sku || undefined,
+    productName: row.product_name || undefined,
+    category: row.category || undefined,
+    quantity: Math.max(1, Number(row.quantity || 1)),
+    isGift: Boolean(row.is_gift),
+  };
+}
+
+function mapPromotionRow(row, items = []) {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description || '',
+    benefitType: row.benefit_type === 'package_price' ? 'package_price' : 'gift_items',
+    packagePrice:
+      row.package_price !== null && row.package_price !== undefined
+        ? Number(row.package_price)
+        : undefined,
+    startDate: row.start_date || undefined,
+    endDate: row.end_date || undefined,
+    active: Boolean(row.active),
+    items,
+    createdByUid: row.created_by_uid || 'system',
+    createdByName: row.created_by_name || undefined,
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  };
+}
+
+function mapInventoryAuditItemRow(row) {
+  return {
+    id: row.id !== undefined && row.id !== null ? row.id : undefined,
+    productId: row.product_id || '',
+    sku: row.sku,
+    name: row.name,
+    category: row.category || '',
+    brand: row.brand || '',
+    size: row.size || 'Única',
+    color: row.color || '',
+    systemQty: Number(row.system_qty || 0),
+    countedQty: Number(row.counted_qty || 0),
+    difference: Number(row.difference || 0),
+  };
+}
+
+function mapInventoryAuditRow(row, items = []) {
+  return {
+    id: row.id,
+    folio: row.folio,
+    branchId: row.branch_id,
+    branchName: row.branch_name,
+    categoryFilter: row.category_filter || 'Todas',
+    brandFilter: row.brand_filter || 'Todas',
+    auditedByUid: row.audited_by_uid || 'system',
+    auditedByName: row.audited_by_name,
+    auditedByUsuario: row.audited_by_usuario || '',
+    totalProducts: Number(row.total_products || 0),
+    totalSystemUnits: Number(row.total_system_units || 0),
+    totalCountedUnits: Number(row.total_counted_units || 0),
+    discrepancyCount: Number(row.discrepancy_count || 0),
+    appliedAdjustment: Boolean(row.applied_adjustment),
+    notes: row.notes || '',
+    items,
+    createdAt: toIso(row.created_at),
   };
 }
 
@@ -1742,6 +1831,277 @@ app.delete(
 );
 
 // -----------------------------------------------------------------------------
+// 7b. Auditorías Físicas de Inventario (/api/inventory-audits)
+// -----------------------------------------------------------------------------
+app.get(
+  '/api/inventory-audits',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const branchId = req.query.branchId ? String(req.query.branchId) : null;
+    const limitCount = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+
+    const whereClause = branchId ? 'WHERE branch_id = ?' : '';
+    const params = branchId ? [branchId, limitCount] : [limitCount];
+
+    const [auditRows] = await pool.query(
+      `SELECT * FROM inventory_audits ${whereClause} ORDER BY created_at DESC LIMIT ?`,
+      params
+    );
+    if (auditRows.length === 0) {
+      res.json([]);
+      return;
+    }
+
+    const auditIds = auditRows.map((a) => a.id);
+    const placeholders = auditIds.map(() => '?').join(',');
+    const [itemRows] = await pool.query(
+      `SELECT * FROM inventory_audit_items WHERE audit_id IN (${placeholders}) ORDER BY id ASC`,
+      auditIds
+    );
+
+    const itemsByAudit = new Map();
+    for (const r of itemRows) {
+      let arr = itemsByAudit.get(r.audit_id);
+      if (!arr) {
+        arr = [];
+        itemsByAudit.set(r.audit_id, arr);
+      }
+      arr.push(mapInventoryAuditItemRow(r));
+    }
+
+    res.json(auditRows.map((row) => mapInventoryAuditRow(row, itemsByAudit.get(row.id) || [])));
+  })
+);
+
+app.get(
+  '/api/inventory-audits/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const [auditRows] = await pool.query(
+      'SELECT * FROM inventory_audits WHERE id = ? LIMIT 1',
+      [req.params.id]
+    );
+    if (auditRows.length === 0) {
+      throw new HttpError(404, 'Auditoría de inventario no encontrada.');
+    }
+    const [itemRows] = await pool.query(
+      'SELECT * FROM inventory_audit_items WHERE audit_id = ? ORDER BY id ASC',
+      [req.params.id]
+    );
+    res.json(mapInventoryAuditRow(auditRows[0], itemRows.map(mapInventoryAuditItemRow)));
+  })
+);
+
+app.post(
+  '/api/inventory-audits',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const {
+      branchId,
+      branchName = '',
+      categoryFilter = 'Todas',
+      brandFilter = 'Todas',
+      appliedAdjustment = false,
+      notes = '',
+      items = [],
+    } = req.body || {};
+    const actor = resolveActor(req, req.body?.actor);
+
+    if (!branchId) {
+      throw new HttpError(400, 'La sucursal es obligatoria para registrar la auditoría.');
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new HttpError(400, 'La auditoría debe incluir al menos un producto.');
+    }
+
+    const cleanCategoryFilter = truncateStr(categoryFilter || 'Todas', 64) || 'Todas';
+    const cleanBrandFilter = truncateStr(brandFilter || 'Todas', 64) || 'Todas';
+    const cleanNotes = truncateStr(notes || '', 500);
+    const shouldAdjust = Boolean(appliedAdjustment);
+
+    const createdAudit = await withTransaction(async (conn) => {
+      const [branchRows] = await conn.query('SELECT id, name FROM branches WHERE id = ? LIMIT 1', [
+        branchId,
+      ]);
+      if (branchRows.length === 0) {
+        throw new HttpError(404, 'La sucursal seleccionada no existe.');
+      }
+      const effectiveBranchName = truncateStr(branchName || branchRows[0].name || branchId, 80);
+
+      const dedupedCountedByProd = new Map();
+      for (const line of items) {
+        const pid = String(line?.productId || '').trim();
+        if (!pid) continue;
+        const rawQty = Number(line?.countedQty);
+        if (!Number.isFinite(rawQty) || rawQty < 0) {
+          throw new HttpError(400, 'Todas las cantidades contadas deben ser números enteros >= 0.');
+        }
+        dedupedCountedByProd.set(pid, Math.max(0, Math.floor(rawQty)));
+      }
+
+      if (dedupedCountedByProd.size === 0) {
+        throw new HttpError(400, 'La auditoría debe incluir al menos un producto válido.');
+      }
+
+      const productIds = Array.from(dedupedCountedByProd.keys());
+      const placeholders = productIds.map(() => '?').join(',');
+
+      const [prodRows] = await conn.query(
+        `SELECT id, sku, barcode_sku, name, category_name, marca, size, color
+         FROM products WHERE id IN (${placeholders})`,
+        productIds
+      );
+      const prodMap = new Map();
+      for (const p of prodRows) prodMap.set(p.id, p);
+
+      const [invRows] = await conn.query(
+        `SELECT product_id, quantity
+         FROM branch_inventory
+         WHERE branch_id = ? AND product_id IN (${placeholders}) FOR UPDATE`,
+        [branchId, ...productIds]
+      );
+      const invMap = new Map();
+      for (const r of invRows) invMap.set(r.product_id, Number(r.quantity || 0));
+
+      const auditItems = [];
+      let totalSystemUnits = 0;
+      let totalCountedUnits = 0;
+      let discrepancyCount = 0;
+
+      for (const pid of productIds) {
+        const prod = prodMap.get(pid);
+        if (!prod) {
+          throw new HttpError(404, `Uno de los productos auditados (${pid}) ya no existe en el catálogo.`);
+        }
+        const systemQty = Math.max(0, invMap.get(pid) ?? 0);
+        const countedQty = dedupedCountedByProd.get(pid) ?? 0;
+        const difference = countedQty - systemQty;
+
+        totalSystemUnits += systemQty;
+        totalCountedUnits += countedQty;
+        if (difference !== 0) {
+          discrepancyCount += 1;
+        }
+
+        auditItems.push({
+          productId: prod.id,
+          sku: truncateStr(prod.barcode_sku || prod.sku, 64),
+          name: truncateStr(prod.name, 140),
+          category: truncateStr(prod.category_name || '', 64),
+          brand: truncateStr(prod.marca || '', 64),
+          size: truncateStr(prod.size || 'Única', 32),
+          color: truncateStr(prod.color || '', 48),
+          systemQty,
+          countedQty,
+          difference,
+        });
+
+        if (shouldAdjust && difference !== 0) {
+          await conn.query(
+            `INSERT INTO branch_inventory (product_id, branch_id, quantity)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), updated_at = CURRENT_TIMESTAMP(3)`,
+            [prod.id, branchId, countedQty]
+          );
+        }
+      }
+
+      const counterKey = `audit_${branchId}`;
+      const [counterRows] = await conn.query(
+        'SELECT last_sequence FROM folio_counters WHERE counter_key = ? FOR UPDATE',
+        [counterKey]
+      );
+      const nextSequence = (Number(counterRows[0]?.last_sequence) || 0) + 1;
+      const assignedFolio = formatInventoryAuditFolio(branchId, nextSequence);
+
+      await conn.query(
+        `INSERT INTO folio_counters (counter_key, branch_id, last_sequence)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE last_sequence = VALUES(last_sequence), updated_at = CURRENT_TIMESTAMP(3)`,
+        [counterKey, branchId, nextSequence]
+      );
+
+      const auditId = generateId('aud');
+      await conn.query(
+        `INSERT INTO inventory_audits (
+          id, folio, branch_id, branch_name, category_filter, brand_filter,
+          audited_by_uid, audited_by_name, audited_by_usuario,
+          total_products, total_system_units, total_counted_units,
+          discrepancy_count, applied_adjustment, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          auditId,
+          assignedFolio,
+          branchId,
+          effectiveBranchName,
+          cleanCategoryFilter,
+          cleanBrandFilter,
+          actor.id,
+          truncateStr(actor.nombreCompleto, 120),
+          truncateStr(actor.usuario, 64),
+          auditItems.length,
+          totalSystemUnits,
+          totalCountedUnits,
+          discrepancyCount,
+          shouldAdjust ? 1 : 0,
+          cleanNotes,
+        ]
+      );
+
+      const ITEM_CHUNK = 250;
+      for (let i = 0; i < auditItems.length; i += ITEM_CHUNK) {
+        const chunk = auditItems.slice(i, i + ITEM_CHUNK);
+        const valuePlaceholders = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+        const flatValues = [];
+        for (const it of chunk) {
+          flatValues.push(
+            auditId,
+            it.productId,
+            it.sku,
+            it.name,
+            it.category,
+            it.brand,
+            it.size,
+            it.color,
+            it.systemQty,
+            it.countedQty,
+            it.difference
+          );
+        }
+        await conn.query(
+          `INSERT INTO inventory_audit_items (
+            audit_id, product_id, sku, name, category, brand, size, color,
+            system_qty, counted_qty, difference
+          ) VALUES ${valuePlaceholders}`,
+          flatValues
+        );
+      }
+
+      await insertAuditLog(conn, {
+        userUid: actor.id,
+        userName: actor.nombreCompleto,
+        userUsuario: actor.usuario,
+        branchId,
+        branchName: effectiveBranchName,
+        actionType: 'AUDITORIA_INVENTARIO',
+        description: `Auditoría ${assignedFolio} en ${effectiveBranchName} (${auditItems.length} SKUs · Sist: ${totalSystemUnits} u. · Físico: ${totalCountedUnits} u. · Diferencias: ${discrepancyCount} · ${shouldAdjust ? 'Inventario ajustado al conteo físico' : 'Solo registro sin ajuste'}).`,
+      });
+
+      const [savedAuditRows] = await conn.query('SELECT * FROM inventory_audits WHERE id = ?', [
+        auditId,
+      ]);
+      const [savedItemRows] = await conn.query(
+        'SELECT * FROM inventory_audit_items WHERE audit_id = ? ORDER BY id ASC',
+        [auditId]
+      );
+      return mapInventoryAuditRow(savedAuditRows[0], savedItemRows.map(mapInventoryAuditItemRow));
+    });
+
+    res.status(201).json(createdAudit);
+  })
+);
+
+// -----------------------------------------------------------------------------
 // 8. Clientes CRM y Datos Fiscales (/api/customers)
 // -----------------------------------------------------------------------------
 app.get(
@@ -2045,61 +2405,10 @@ app.post(
       throw new HttpError(400, 'Método de pago inválido.');
     }
 
-    const totalNum = Math.max(0, Number(Number(total || 0).toFixed(2)));
-    let finalCashAmount = 0;
-    let finalCardAmount = 0;
-    let finalTransferAmount = 0;
-    let finalCashReceived = totalNum;
-    let finalChangeGiven = 0;
-    let finalCardRef = '';
-    let finalTransferRef = '';
-
-    if (paymentMethod === 'Efectivo') {
-      finalCashAmount = totalNum;
-      finalCashReceived = Number(Number(cashReceived || 0).toFixed(2));
-      if (finalCashReceived + 0.001 < totalNum) {
-        throw new HttpError(400, 'El efectivo recibido es menor al total a cobrar.');
-      }
-      finalChangeGiven = Number(Math.max(0, finalCashReceived - totalNum).toFixed(2));
-    } else if (paymentMethod === 'Tarjeta') {
-      finalCardAmount = totalNum;
-      finalCardRef = truncateStr(cardReference, 64);
-    } else if (paymentMethod === 'Transferencia') {
-      finalTransferAmount = totalNum;
-      finalTransferRef = truncateStr(transferReference, 64);
-    } else {
-      const rawCard = Math.max(0, Number(Number(cardAmount || 0).toFixed(2)));
-      const rawTransfer = Math.max(0, Number(Number(transferAmount || 0).toFixed(2)));
-      const rawCash = Math.max(0, Number(Number(cashAmount || 0).toFixed(2)));
-      if (rawCard + rawTransfer - 0.001 > totalNum) {
-        throw new HttpError(
-          400,
-          'La suma de tarjeta y transferencia no puede exceder el total de la venta.'
-        );
-      }
-      if (rawCash + rawCard + rawTransfer + 0.001 < totalNum) {
-        throw new HttpError(
-          400,
-          'La suma de los métodos de pago mixtos debe cubrir el total de la venta.'
-        );
-      }
-      finalCardAmount = rawCard;
-      finalTransferAmount = rawTransfer;
-      finalCashAmount = Number(Math.max(0, totalNum - rawCard - rawTransfer).toFixed(2));
-      const cashHanded = Number(Number(cashReceived || 0).toFixed(2));
-      finalCashReceived =
-        finalCashAmount > 0 ? Math.max(finalCashAmount, cashHanded > 0 ? cashHanded : rawCash) : 0;
-      if (finalCashAmount > 0 && cashHanded > 0 && cashHanded + 0.001 < finalCashAmount) {
-        throw new HttpError(
-          400,
-          'El efectivo entregado es menor a la parte en efectivo del pago mixto.'
-        );
-      }
-      finalChangeGiven =
-        finalCashAmount > 0 ? Number(Math.max(0, finalCashReceived - finalCashAmount).toFixed(2)) : 0;
-      finalCardRef = finalCardAmount > 0 ? truncateStr(cardReference, 64) : '';
-      finalTransferRef = finalTransferAmount > 0 ? truncateStr(transferReference, 64) : '';
-    }
+    const safeDiscountType = ['none', 'fixed', 'percent'].includes(discountType)
+      ? discountType
+      : 'none';
+    const safeDiscountValue = Math.max(0, Number(Number(discountValue || 0).toFixed(2)));
 
     const createdSale = await withTransaction(async (conn) => {
       const [counterRows] = await conn.query(
@@ -2152,7 +2461,12 @@ app.post(
           [line.productId, branchId, currentQty - qty]
         );
 
-        const unitPrice = Number(prod.price || 0);
+        const isPromo = Boolean(line.isPromo);
+        const promotionId = line.promotionId ? truncateStr(line.promotionId, 64) : null;
+        const originalPrice = Number(prod.price || 0);
+        const unitPrice = isPromo ? 0 : originalPrice;
+        const lineTotal = isPromo ? 0 : Number((unitPrice * qty).toFixed(2));
+
         validatedItems.push({
           productId: prod.id,
           sku: prod.sku,
@@ -2160,9 +2474,81 @@ app.post(
           size: prod.size,
           color: prod.color,
           unitPrice,
+          originalPrice,
+          isPromo,
+          promotionId,
           quantity: qty,
-          lineTotal: Number((unitPrice * qty).toFixed(2)),
+          lineTotal,
         });
+      }
+
+      const serverSubtotal = Number(
+        validatedItems.reduce((sum, it) => sum + it.lineTotal, 0).toFixed(2)
+      );
+      let serverDiscountAmount = 0;
+      if (safeDiscountType === 'percent' && serverSubtotal > 0) {
+        const clampedPct = Math.min(100, safeDiscountValue);
+        serverDiscountAmount = Number(((serverSubtotal * clampedPct) / 100).toFixed(2));
+      } else if (safeDiscountType === 'fixed' && serverSubtotal > 0) {
+        serverDiscountAmount = Number(Math.min(serverSubtotal, safeDiscountValue).toFixed(2));
+      }
+      const totalNum = Math.max(0, Number((serverSubtotal - serverDiscountAmount).toFixed(2)));
+
+      let finalCashAmount = 0;
+      let finalCardAmount = 0;
+      let finalTransferAmount = 0;
+      let finalCashReceived = totalNum;
+      let finalChangeGiven = 0;
+      let finalCardRef = '';
+      let finalTransferRef = '';
+
+      if (paymentMethod === 'Efectivo') {
+        finalCashAmount = totalNum;
+        finalCashReceived = Number(Number(cashReceived || 0).toFixed(2));
+        if (finalCashReceived + 0.001 < totalNum) {
+          throw new HttpError(400, 'El efectivo recibido es menor al total a cobrar.');
+        }
+        finalChangeGiven = Number(Math.max(0, finalCashReceived - totalNum).toFixed(2));
+      } else if (paymentMethod === 'Tarjeta') {
+        finalCardAmount = totalNum;
+        finalCardRef = truncateStr(cardReference, 64);
+      } else if (paymentMethod === 'Transferencia') {
+        finalTransferAmount = totalNum;
+        finalTransferRef = truncateStr(transferReference, 64);
+      } else {
+        const rawCard = Math.max(0, Number(Number(cardAmount || 0).toFixed(2)));
+        const rawTransfer = Math.max(0, Number(Number(transferAmount || 0).toFixed(2)));
+        const rawCash = Math.max(0, Number(Number(cashAmount || 0).toFixed(2)));
+        if (rawCard + rawTransfer - 0.001 > totalNum) {
+          throw new HttpError(
+            400,
+            'La suma de tarjeta y transferencia no puede exceder el total de la venta.'
+          );
+        }
+        if (rawCash + rawCard + rawTransfer + 0.001 < totalNum) {
+          throw new HttpError(
+            400,
+            'La suma de los métodos de pago mixtos debe cubrir el total de la venta.'
+          );
+        }
+        finalCardAmount = rawCard;
+        finalTransferAmount = rawTransfer;
+        finalCashAmount = Number(Math.max(0, totalNum - rawCard - rawTransfer).toFixed(2));
+        const cashHanded = Number(Number(cashReceived || 0).toFixed(2));
+        finalCashReceived =
+          finalCashAmount > 0 ? Math.max(finalCashAmount, cashHanded > 0 ? cashHanded : rawCash) : 0;
+        if (finalCashAmount > 0 && cashHanded > 0 && cashHanded + 0.001 < finalCashAmount) {
+          throw new HttpError(
+            400,
+            'El efectivo entregado es menor a la parte en efectivo del pago mixto.'
+          );
+        }
+        finalChangeGiven =
+          finalCashAmount > 0
+            ? Number(Math.max(0, finalCashReceived - finalCashAmount).toFixed(2))
+            : 0;
+        finalCardRef = finalCardAmount > 0 ? truncateStr(cardReference, 64) : '';
+        finalTransferRef = finalTransferAmount > 0 ? truncateStr(transferReference, 64) : '';
       }
 
       const saleId = generateId('sale');
@@ -2184,10 +2570,10 @@ app.post(
           truncateStr(actor.usuario, 64),
           customer?.id || null,
           truncateStr(customer?.nombreCompleto || '', 120),
-          Number(subtotal),
-          discountType,
-          Number(discountValue),
-          Number(discountAmount),
+          serverSubtotal,
+          safeDiscountType,
+          safeDiscountValue,
+          serverDiscountAmount,
           totalNum,
           paymentMethod,
           finalCashAmount,
@@ -2204,8 +2590,8 @@ app.post(
       for (const item of validatedItems) {
         const [itemInsert] = await conn.query(
           `INSERT INTO sale_items (
-            sale_id, product_id, sku, name, size, color, unit_price, quantity, line_total
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            sale_id, product_id, sku, name, size, color, unit_price, original_price, is_promo, promotion_id, quantity, line_total
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             saleId,
             item.productId,
@@ -2214,6 +2600,9 @@ app.post(
             item.size,
             item.color,
             item.unitPrice,
+            item.originalPrice,
+            item.isPromo ? 1 : 0,
+            item.promotionId || null,
             item.quantity,
             item.lineTotal,
           ]
@@ -2222,6 +2611,10 @@ app.post(
       }
 
       const totalUnits = insertedItems.reduce((sum, it) => sum + it.quantity, 0);
+      const promoUnits = insertedItems
+        .filter((it) => it.isPromo)
+        .reduce((sum, it) => sum + it.quantity, 0);
+      const promoText = promoUnits > 0 ? `, ${promoUnits} promo/regalo` : '';
       const refText =
         paymentMethod === 'Mixto'
           ? ` (Efec: ${formatCurrency(finalCashAmount)}, Tarj: ${formatCurrency(finalCardAmount)}, Transf: ${formatCurrency(finalTransferAmount)})`
@@ -2238,7 +2631,7 @@ app.post(
         branchId,
         branchName,
         actionType: 'VENTA_REALIZADA',
-        description: `Venta folio ${assignedFolio} en ${branchName} por ${formatCurrency(totalNum)} (${totalUnits} u., ${paymentMethod}${refText}${customer ? `, Cliente: ${customer.nombreCompleto}` : ''}).`,
+        description: `Venta folio ${assignedFolio} en ${branchName} por ${formatCurrency(totalNum)} (${totalUnits} u.${promoText}, ${paymentMethod}${refText}${customer ? `, Cliente: ${customer.nombreCompleto}` : ''}).`,
       });
 
       const [saleRows] = await conn.query('SELECT * FROM sales WHERE id = ?', [saleId]);
@@ -2792,6 +3185,7 @@ app.post(
       branchName,
       customer,
       items = [],
+      appliedPromotionId = null,
       initialDeposit = 0,
       paymentMethod = 'Efectivo',
       cashReceived = 0,
@@ -2820,6 +3214,16 @@ app.post(
          ON DUPLICATE KEY UPDATE last_sequence = VALUES(last_sequence), updated_at = CURRENT_TIMESTAMP(3)`,
         [counterKey, branchId, nextSequence]
       );
+
+      let activePromo = null;
+      if (appliedPromotionId) {
+        const [promoRows] = await conn.query('SELECT * FROM promotions WHERE id = ? LIMIT 1', [
+          String(appliedPromotionId),
+        ]);
+        if (promoRows.length > 0 && Boolean(promoRows[0].active)) {
+          activePromo = promoRows[0];
+        }
+      }
 
       const validatedItems = [];
       for (const line of items) {
@@ -2857,7 +3261,10 @@ app.post(
           [line.productId, branchId, avail - qty]
         );
 
-        const unitPrice = Number(prod.price || 0);
+        const isPromo = Boolean(line.isPromo);
+        const promotionId = line.promotionId ? truncateStr(line.promotionId, 64) : null;
+        const originalPrice = Number(prod.price || 0);
+        const unitPrice = isPromo ? 0 : originalPrice;
         validatedItems.push({
           productId: prod.id,
           sku: prod.sku,
@@ -2865,9 +3272,53 @@ app.post(
           size: prod.size,
           color: prod.color,
           unitPrice,
+          originalPrice,
+          isPromo,
+          promotionId,
           quantity: qty,
-          lineTotal: Number((unitPrice * qty).toFixed(2)),
+          lineTotal: isPromo ? 0 : Number((unitPrice * qty).toFixed(2)),
         });
+      }
+
+      if (
+        activePromo &&
+        activePromo.benefit_type === 'package_price' &&
+        activePromo.package_price !== null &&
+        activePromo.package_price !== undefined
+      ) {
+        const targetSum = Math.max(0, Number(Number(activePromo.package_price).toFixed(2)));
+        const promoPaidIndices = validatedItems
+          .map((it, idx) => (!it.isPromo && it.promotionId === activePromo.id ? idx : -1))
+          .filter((idx) => idx >= 0);
+        const regularPaidSum = promoPaidIndices.reduce(
+          (sum, idx) => sum + validatedItems[idx].lineTotal,
+          0
+        );
+        if (promoPaidIndices.length > 0 && regularPaidSum > targetSum) {
+          const ratio = targetSum / regularPaidSum;
+          for (const idx of promoPaidIndices) {
+            const newLineTotal = Number((validatedItems[idx].lineTotal * ratio).toFixed(2));
+            validatedItems[idx].lineTotal = newLineTotal;
+            validatedItems[idx].unitPrice = Number(
+              (newLineTotal / validatedItems[idx].quantity).toFixed(2)
+            );
+          }
+          const scaledSum = promoPaidIndices.reduce(
+            (sum, idx) => sum + validatedItems[idx].lineTotal,
+            0
+          );
+          const diff = Number((targetSum - scaledSum).toFixed(2));
+          if (diff !== 0) {
+            const firstIdx = promoPaidIndices[0];
+            validatedItems[firstIdx].lineTotal = Math.max(
+              0,
+              Number((validatedItems[firstIdx].lineTotal + diff).toFixed(2))
+            );
+            validatedItems[firstIdx].unitPrice = Number(
+              (validatedItems[firstIdx].lineTotal / validatedItems[firstIdx].quantity).toFixed(2)
+            );
+          }
+        }
       }
 
       const freshTotal = Number(
@@ -2913,8 +3364,8 @@ app.post(
       for (const item of validatedItems) {
         await conn.query(
           `INSERT INTO layaway_items (
-            layaway_id, product_id, sku, name, size, color, unit_price, quantity, line_total
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            layaway_id, product_id, sku, name, size, color, unit_price, original_price, is_promo, promotion_id, quantity, line_total
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             layawayId,
             item.productId,
@@ -2923,6 +3374,9 @@ app.post(
             item.size,
             item.color,
             item.unitPrice,
+            item.originalPrice,
+            item.isPromo ? 1 : 0,
+            item.promotionId || null,
             item.quantity,
             item.lineTotal,
           ]
@@ -3415,6 +3869,352 @@ app.get('/api/logs', requireAuth, getLogsHandler);
 app.get('/api/audit-logs', requireAuth, getLogsHandler);
 app.post('/api/logs', requireAuth, postLogHandler);
 app.post('/api/audit-logs', requireAuth, postLogHandler);
+
+// -----------------------------------------------------------------------------
+// 13. Paquetes y Promociones (/api/promotions)
+// -----------------------------------------------------------------------------
+async function loadPromotionById(executor, promotionId) {
+  const [rows] = await executor.query('SELECT * FROM promotions WHERE id = ? LIMIT 1', [
+    promotionId,
+  ]);
+  if (rows.length === 0) return null;
+  const [itemRows] = await executor.query(
+    'SELECT * FROM promotion_items WHERE promotion_id = ? ORDER BY sort_order ASC, id ASC',
+    [promotionId]
+  );
+  return mapPromotionRow(rows[0], itemRows.map(mapPromotionItemRow));
+}
+
+function normalizePromotionItemsPayload(rawItems) {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    throw new HttpError(400, 'La promoción debe incluir al menos un artículo o categoría.');
+  }
+  if (rawItems.length > 30) {
+    throw new HttpError(400, 'La promoción admite máximo 30 reglas de artículos.');
+  }
+  return rawItems.map((it, idx) => {
+    const matchType = it?.matchType === 'category' ? 'category' : 'product';
+    const quantity = Math.min(100, Math.max(1, Math.floor(Number(it?.quantity) || 1)));
+    const isGift = Boolean(it?.isGift);
+    if (matchType === 'product') {
+      const productId = truncateStr(it?.productId || '', 64);
+      if (!productId) {
+        throw new HttpError(400, `Selecciona un producto válido en la fila #${idx + 1}.`);
+      }
+      return {
+        matchType: 'product',
+        productId,
+        sku: truncateStr(it?.sku || '', 64),
+        productName: truncateStr(it?.productName || '', 140),
+        category: truncateStr(it?.category || '', 64),
+        quantity,
+        isGift,
+      };
+    }
+    const category = truncateStr(it?.category || '', 64);
+    if (!category) {
+      throw new HttpError(400, `Selecciona una categoría válida en la fila #${idx + 1}.`);
+    }
+    return {
+      matchType: 'category',
+      productId: null,
+      sku: '',
+      productName: '',
+      category,
+      quantity,
+      isGift,
+    };
+  });
+}
+
+app.get(
+  '/api/promotions',
+  requireAuth,
+  asyncHandler(async (_req, res) => {
+    const [promoRows] = await pool.query(
+      'SELECT * FROM promotions ORDER BY created_at DESC LIMIT 500'
+    );
+    if (promoRows.length === 0) {
+      res.json([]);
+      return;
+    }
+    const ids = promoRows.map((p) => p.id);
+    const ph = ids.map(() => '?').join(',');
+    const [itemRows] = await pool.query(
+      `SELECT * FROM promotion_items WHERE promotion_id IN (${ph}) ORDER BY sort_order ASC, id ASC`,
+      ids
+    );
+    const itemsByPromo = new Map();
+    for (const r of itemRows) {
+      let arr = itemsByPromo.get(r.promotion_id);
+      if (!arr) {
+        arr = [];
+        itemsByPromo.set(r.promotion_id, arr);
+      }
+      arr.push(mapPromotionItemRow(r));
+    }
+    res.json(promoRows.map((row) => mapPromotionRow(row, itemsByPromo.get(row.id) || [])));
+  })
+);
+
+app.post(
+  '/api/promotions',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const {
+      name = '',
+      description = '',
+      benefitType = 'gift_items',
+      packagePrice,
+      startDate = '',
+      endDate = '',
+      active = true,
+      items = [],
+    } = req.body || {};
+    const actor = resolveActor(req, req.body?.actor);
+
+    const cleanName = truncateStr(name, 120);
+    if (!cleanName) {
+      throw new HttpError(400, 'El nombre de la promoción es obligatorio.');
+    }
+    const safeBenefit = benefitType === 'package_price' ? 'package_price' : 'gift_items';
+    const cleanPackagePrice =
+      safeBenefit === 'package_price'
+        ? Math.max(0, Number(Number(packagePrice || 0).toFixed(2)))
+        : null;
+    const cleanStart = truncateStr(startDate || '', 20) || null;
+    const cleanEnd = truncateStr(endDate || '', 20) || null;
+    if (cleanStart && cleanEnd && cleanEnd < cleanStart) {
+      throw new HttpError(400, 'La fecha de fin no puede ser anterior a la fecha de inicio.');
+    }
+
+    const normalizedItems = normalizePromotionItemsPayload(items);
+    const promoId = generateId('promo');
+
+    const created = await withTransaction(async (conn) => {
+      await conn.query(
+        `INSERT INTO promotions (
+          id, name, description, benefit_type, package_price, start_date, end_date, active, created_by_uid, created_by_name
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          promoId,
+          cleanName,
+          truncateStr(description || '', 400),
+          safeBenefit,
+          cleanPackagePrice,
+          cleanStart,
+          cleanEnd,
+          active ? 1 : 0,
+          actor.id,
+          truncateStr(actor.nombreCompleto || '', 120),
+        ]
+      );
+
+      for (let idx = 0; idx < normalizedItems.length; idx++) {
+        const it = normalizedItems[idx];
+        await conn.query(
+          `INSERT INTO promotion_items (
+            promotion_id, match_type, product_id, sku, product_name, category, quantity, is_gift, sort_order
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            promoId,
+            it.matchType,
+            it.productId || null,
+            it.sku || '',
+            it.productName || '',
+            it.category || '',
+            it.quantity,
+            it.isGift ? 1 : 0,
+            idx,
+          ]
+        );
+      }
+
+      await insertAuditLog(conn, {
+        userUid: actor.id,
+        userName: actor.nombreCompleto,
+        userUsuario: actor.usuario,
+        branchId: actor.sucursalAsignada || 'all',
+        branchName: 'General',
+        actionType: 'PROMOCION_CREADA',
+        description: `Promoción creada "${cleanName}" (${safeBenefit === 'package_price' ? `Paquete ${formatCurrency(cleanPackagePrice || 0)}` : 'Artículos de regalo'}, ${normalizedItems.length} regla(s)).`,
+      });
+
+      return loadPromotionById(conn, promoId);
+    });
+
+    res.status(201).json(created);
+  })
+);
+
+app.put(
+  '/api/promotions/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const promoId = req.params.id;
+    const {
+      name = '',
+      description = '',
+      benefitType = 'gift_items',
+      packagePrice,
+      startDate = '',
+      endDate = '',
+      active = true,
+      items = [],
+    } = req.body || {};
+    const actor = resolveActor(req, req.body?.actor);
+
+    const cleanName = truncateStr(name, 120);
+    if (!cleanName) {
+      throw new HttpError(400, 'El nombre de la promoción es obligatorio.');
+    }
+    const safeBenefit = benefitType === 'package_price' ? 'package_price' : 'gift_items';
+    const cleanPackagePrice =
+      safeBenefit === 'package_price'
+        ? Math.max(0, Number(Number(packagePrice || 0).toFixed(2)))
+        : null;
+    const cleanStart = truncateStr(startDate || '', 20) || null;
+    const cleanEnd = truncateStr(endDate || '', 20) || null;
+    if (cleanStart && cleanEnd && cleanEnd < cleanStart) {
+      throw new HttpError(400, 'La fecha de fin no puede ser anterior a la fecha de inicio.');
+    }
+
+    const normalizedItems = normalizePromotionItemsPayload(items);
+
+    const updated = await withTransaction(async (conn) => {
+      const [existing] = await conn.query('SELECT id FROM promotions WHERE id = ? FOR UPDATE', [
+        promoId,
+      ]);
+      if (existing.length === 0) throw new HttpError(404, 'La promoción no existe.');
+
+      await conn.query(
+        `UPDATE promotions SET
+          name = ?,
+          description = ?,
+          benefit_type = ?,
+          package_price = ?,
+          start_date = ?,
+          end_date = ?,
+          active = ?,
+          updated_at = CURRENT_TIMESTAMP(3)
+        WHERE id = ?`,
+        [
+          cleanName,
+          truncateStr(description || '', 400),
+          safeBenefit,
+          cleanPackagePrice,
+          cleanStart,
+          cleanEnd,
+          active ? 1 : 0,
+          promoId,
+        ]
+      );
+
+      await conn.query('DELETE FROM promotion_items WHERE promotion_id = ?', [promoId]);
+      for (let idx = 0; idx < normalizedItems.length; idx++) {
+        const it = normalizedItems[idx];
+        await conn.query(
+          `INSERT INTO promotion_items (
+            promotion_id, match_type, product_id, sku, product_name, category, quantity, is_gift, sort_order
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            promoId,
+            it.matchType,
+            it.productId || null,
+            it.sku || '',
+            it.productName || '',
+            it.category || '',
+            it.quantity,
+            it.isGift ? 1 : 0,
+            idx,
+          ]
+        );
+      }
+
+      await insertAuditLog(conn, {
+        userUid: actor.id,
+        userName: actor.nombreCompleto,
+        userUsuario: actor.usuario,
+        branchId: actor.sucursalAsignada || 'all',
+        branchName: 'General',
+        actionType: 'PROMOCION_EDITADA',
+        description: `Promoción actualizada "${cleanName}" (${active ? 'Activa' : 'Inactiva'}).`,
+      });
+
+      return loadPromotionById(conn, promoId);
+    });
+
+    res.json(updated);
+  })
+);
+
+app.patch(
+  '/api/promotions/:id/toggle',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const promoId = req.params.id;
+    const active = Boolean(req.body?.active);
+    const actor = resolveActor(req, req.body?.actor);
+
+    const updated = await withTransaction(async (conn) => {
+      const [existing] = await conn.query(
+        'SELECT id, name FROM promotions WHERE id = ? FOR UPDATE',
+        [promoId]
+      );
+      if (existing.length === 0) throw new HttpError(404, 'La promoción no existe.');
+
+      await conn.query(
+        'UPDATE promotions SET active = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?',
+        [active ? 1 : 0, promoId]
+      );
+
+      await insertAuditLog(conn, {
+        userUid: actor.id,
+        userName: actor.nombreCompleto,
+        userUsuario: actor.usuario,
+        branchId: actor.sucursalAsignada || 'all',
+        branchName: 'General',
+        actionType: 'PROMOCION_EDITADA',
+        description: `Promoción "${existing[0].name}" ${active ? 'activada' : 'desactivada'}.`,
+      });
+
+      return loadPromotionById(conn, promoId);
+    });
+
+    res.json(updated);
+  })
+);
+
+app.delete(
+  '/api/promotions/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const promoId = req.params.id;
+    const actor = resolveActor(req, req.body?.actor);
+
+    await withTransaction(async (conn) => {
+      const [existing] = await conn.query(
+        'SELECT id, name FROM promotions WHERE id = ? FOR UPDATE',
+        [promoId]
+      );
+      if (existing.length === 0) throw new HttpError(404, 'La promoción no existe.');
+
+      await conn.query('DELETE FROM promotions WHERE id = ?', [promoId]);
+
+      await insertAuditLog(conn, {
+        userUid: actor.id,
+        userName: actor.nombreCompleto,
+        userUsuario: actor.usuario,
+        branchId: actor.sucursalAsignada || 'all',
+        branchName: 'General',
+        actionType: 'PROMOCION_ELIMINADA',
+        description: `Promoción eliminada "${existing[0].name}".`,
+      });
+    });
+
+    res.status(204).end();
+  })
+);
 
 // -----------------------------------------------------------------------------
 // Manejo Global de Errores

@@ -9,12 +9,16 @@ import type {
   Customer,
   CustomerFiscalData,
   DiscountType,
+  InventoryAudit,
   Layaway,
   LayawayPayment,
   OperatingScope,
   PaymentMethod,
   Product,
   ProductCategory,
+  Promotion,
+  PromotionBenefitType,
+  PromotionItem,
   RefundMethod,
   Sale,
   SaleReturn,
@@ -179,6 +183,19 @@ export interface BulkExcelImportResult {
   createdProducts: Product[];
 }
 
+export interface CreateInventoryAuditInput {
+  branchId: BranchId;
+  branchName: string;
+  categoryFilter: string;
+  brandFilter: string;
+  appliedAdjustment: boolean;
+  notes: string;
+  items: {
+    productId: string;
+    countedQty: number;
+  }[];
+}
+
 export interface IInventoryService {
   subscribeProducts(
     onData: (products: Product[]) => void,
@@ -233,12 +250,28 @@ export interface IInventoryService {
     input: { items: BranchInfo[]; auditDescription: string },
     actor: ServiceActor
   ): Promise<void>;
+  subscribeInventoryAudits(
+    options: { branchId?: BranchId; limitCount?: number },
+    onData: (audits: InventoryAudit[]) => void,
+    onError?: (err: Error) => void
+  ): Unsubscribe;
+  getInventoryAuditById(auditId: string): Promise<InventoryAudit | null>;
+  createInventoryAudit(
+    input: CreateInventoryAuditInput,
+    actor: ServiceActor
+  ): Promise<InventoryAudit>;
 }
 
 export interface CreateSaleInput {
   branchId: BranchId;
   branchName: string;
-  items: { productId: string; productName: string; quantity: number }[];
+  items: {
+    productId: string;
+    productName: string;
+    quantity: number;
+    isPromo?: boolean;
+    promotionId?: string;
+  }[];
   subtotal: number;
   discountType: DiscountType;
   discountValue: number;
@@ -348,7 +381,14 @@ export interface CreateLayawayInput {
   branchId: BranchId;
   branchName: string;
   customer: { id: string; nombreCompleto: string; telefono: string };
-  items: { productId: string; productName: string; quantity: number }[];
+  items: {
+    productId: string;
+    productName: string;
+    quantity: number;
+    isPromo?: boolean;
+    promotionId?: string;
+  }[];
+  appliedPromotionId?: string;
   initialDeposit: number;
   paymentMethod: PaymentMethod;
   cashReceived: number;
@@ -433,6 +473,36 @@ export interface ICustomerService {
   ): Promise<void>;
 }
 
+export interface PromotionUpsertInput {
+  name: string;
+  description: string;
+  benefitType: PromotionBenefitType;
+  packagePrice?: number;
+  startDate?: string;
+  endDate?: string;
+  active: boolean;
+  items: PromotionItem[];
+}
+
+export interface IPromotionService {
+  subscribePromotions(
+    onData: (promotions: Promotion[]) => void,
+    onError?: (err: Error) => void
+  ): Unsubscribe;
+  createPromotion(input: PromotionUpsertInput, actor: ServiceActor): Promise<Promotion>;
+  updatePromotion(
+    existingPromotion: Promotion,
+    input: PromotionUpsertInput,
+    actor: ServiceActor
+  ): Promise<Promotion>;
+  togglePromotion(
+    promotion: Promotion,
+    active: boolean,
+    actor: ServiceActor
+  ): Promise<Promotion>;
+  deletePromotion(promotion: Promotion, actor: ServiceActor): Promise<void>;
+}
+
 export interface ILogService {
   recordAuditLog(payload: AuditPayload): Promise<void>;
   subscribeLogs(
@@ -449,5 +519,6 @@ export interface IDataProvider {
   readonly salesService: ISalesService;
   readonly layawayService: ILayawayService;
   readonly customerService: ICustomerService;
+  readonly promotionService: IPromotionService;
   readonly logService: ILogService;
 }

@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -21,6 +22,7 @@ import {
   formatCashShiftFolio,
   formatConsecutiveFolio,
   formatCurrency,
+  formatInventoryAuditFolio,
   formatLayawayFolio,
   formatSaleReturnFolio,
   generateId,
@@ -44,9 +46,13 @@ import {
   type CashRegisterShift,
   type CategoriesConfig,
   type Customer,
+  type InventoryAudit,
+  type InventoryAuditItem,
   type Layaway,
   type LayawayPayment,
   type Product,
+  type Promotion,
+  type PromotionItem,
   type Sale,
   type SaleItem,
   type SaleReturn,
@@ -63,6 +69,7 @@ import type {
   IInventoryService,
   ILayawayService,
   ILogService,
+  IPromotionService,
   ISalesService,
 } from '../types';
 
@@ -941,6 +948,250 @@ const inventoryService: IInventoryService = {
       handleFirestoreError(err, OperationType.WRITE, 'settings/branches');
     }
   },
+
+  subscribeInventoryAudits({ branchId, limitCount = 100 }, onData, onError) {
+    const auditsRef = collection(db, 'inventory_audits');
+    const q = branchId
+      ? query(auditsRef, where('branchId', '==', branchId), limit(limitCount))
+      : query(auditsRef, orderBy('createdAt', 'desc'), limit(limitCount));
+
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<InventoryAudit, 'id'>) }) as InventoryAudit)
+          .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+        onData(list);
+      },
+      (error) => {
+        if (onError) {
+          onError(error);
+          return;
+        }
+        handleFirestoreError(error, OperationType.LIST, 'inventory_audits');
+      }
+    );
+  },
+
+  async getInventoryAuditById(auditId) {
+    try {
+      const snap = await getDoc(doc(db, 'inventory_audits', auditId));
+      if (!snap.exists()) return null;
+      return { id: snap.id, ...(snap.data() as Omit<InventoryAudit, 'id'>) } as InventoryAudit;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `inventory_audits/${auditId}`);
+    }
+  },
+
+  async createInventoryAudit(input, actor) {
+    if (!input.items || input.items.length === 0) {
+      throw new Error('Debes incluir al menos 1 producto en la auditoría.');
+    }
+    if (input.items.length > 2500) {
+      throw new Error(
+        'La auditoría supera el límite de 2,500 artículos por acta. Filtra por categoría o marca para auditar por secciones.'
+      );
+    }
+
+    const auditId = generateId('aud');
+    const auditRef = doc(db, 'inventory_audits', auditId);
+    const counterId = `audit_${input.branchId}`;
+    const counterRef = doc(db, 'counters', counterId);
+    const logRef = doc(db, 'audit_logs', generateId('log'));
+    const shouldAdjust = Boolean(input.appliedAdjustment);
+    const cleanNotes = truncateStr((input.notes || '').trim(), 500);
+    const cleanCategoryFilter = truncateStr((input.categoryFilter || 'Todas').trim() || 'Todas', 64);
+    const cleanBrandFilter = truncateStr((input.brandFilter || 'Todas').trim() || 'Todas', 64);
+
+    let createdAudit: InventoryAudit | null = null;
+
+    try {
+      // Read product documents once to validate authoritative system quantities when needed
+      const uniqueProductIds = Array.from(new Set(input.items.map((it) => it.productId)));
+      const productSnapsMap = new Map<string, Product>();
+
+      if (uniqueProductIds.length <= 400 && !shouldAdjust) {
+        // Light validation read via collection or individual docs when small
+        const allSnap = await getDocs(query(collection(db, 'products'), limit(5000)));
+        for (const d of allSnap.docs) {
+          productSnapsMap.set(d.id, { id: d.id, ...(d.data() as Omit<Product, 'id'>) });
+        }
+      } else {
+        const allSnap = await getDocs(query(collection(db, 'products'), limit(5000)));
+        for (const d of allSnap.docs) {
+          productSnapsMap.set(d.id, { id: d.id, ...(d.data() as Omit<Product, 'id'>) });
+        }
+      }
+
+      const normalizedItems: InventoryAuditItem[] = [];
+      let totalSystemUnits = 0;
+      let totalCountedUnits = 0;
+      let discrepancyCount = 0;
+      const itemsToAdjust: Array<{ productId: string; nextStock: StockMap }> = [];
+
+      for (const rawItem of input.items) {
+        const prod = productSnapsMap.get(rawItem.productId);
+        if (!prod) continue;
+        const systemQty = Math.max(0, Math.floor(Number(prod.stock?.[input.branchId]) || 0));
+        const countedQty = Math.max(0, Math.floor(Number(rawItem.countedQty) || 0));
+        const difference = countedQty - systemQty;
+
+        totalSystemUnits += systemQty;
+        totalCountedUnits += countedQty;
+        if (difference !== 0) {
+          discrepancyCount += 1;
+          if (shouldAdjust) {
+            itemsToAdjust.push({
+              productId: prod.id,
+              nextStock: {
+                ...(prod.stock || {}),
+                [input.branchId]: countedQty,
+              },
+            });
+          }
+        }
+
+        normalizedItems.push({
+          productId: prod.id,
+          sku: truncateStr((prod.sku || 'SIN-SKU').trim() || 'SIN-SKU', 64),
+          name: truncateStr((prod.name || 'Producto').trim() || 'Producto', 140),
+          category: truncateStr((prod.category || '').trim(), 64),
+          brand: truncateStr((prod.marca || '').trim(), 64),
+          size: truncateStr((prod.size || '').trim(), 32),
+          color: truncateStr((prod.color || '').trim(), 48),
+          systemQty,
+          countedQty,
+          difference,
+        });
+      }
+
+      if (normalizedItems.length === 0) {
+        throw new Error('Ninguno de los productos de la auditoría existe en el catálogo.');
+      }
+
+      // If more than 450 distinct products need stock updates, update them in writeBatch chunks first
+      // to stay well under Firestore's 500-operation transaction cap.
+      const useSeparateStockBatches = shouldAdjust && itemsToAdjust.length > 450;
+      if (useSeparateStockBatches) {
+        for (let i = 0; i < itemsToAdjust.length; i += 400) {
+          const chunk = itemsToAdjust.slice(i, i + 400);
+          const batch = writeBatch(db);
+          for (const adj of chunk) {
+            batch.update(doc(db, 'products', adj.productId), {
+              stock: adj.nextStock,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        }
+      }
+
+      await runTransaction(db, async (tx) => {
+        const adjRefs = !useSeparateStockBatches
+          ? itemsToAdjust.map((adj) => doc(db, 'products', adj.productId))
+          : [];
+        const [counterSnap, ...adjSnaps] = await Promise.all([
+          tx.get(counterRef),
+          ...adjRefs.map((r) => tx.get(r)),
+        ]);
+
+        const currentSeq = counterSnap.exists()
+          ? Number(counterSnap.data()?.lastSequence) || 0
+          : 0;
+        const nextSequence = currentSeq + 1;
+        const assignedFolio = formatInventoryAuditFolio(input.branchId, nextSequence);
+
+        if (counterSnap.exists()) {
+          tx.update(counterRef, {
+            branchId: counterId,
+            lastSequence: nextSequence,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(counterRef, {
+            branchId: counterId,
+            lastSequence: 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (!useSeparateStockBatches) {
+          for (let i = 0; i < itemsToAdjust.length; i++) {
+            const adj = itemsToAdjust[i];
+            const pSnap = adjSnaps[i];
+            if (!pSnap.exists()) continue;
+            const freshData = pSnap.data() as Product;
+            const targetItem = normalizedItems.find((it) => it.productId === adj.productId);
+            if (!targetItem) continue;
+            tx.update(adjRefs[i], {
+              stock: {
+                ...(freshData.stock || {}),
+                [input.branchId]: targetItem.countedQty,
+              },
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+
+        const auditPayload: Omit<InventoryAudit, 'id' | 'createdAt'> & {
+          id: string;
+          createdAt: ReturnType<typeof serverTimestamp>;
+        } = {
+          id: auditId,
+          folio: assignedFolio,
+          branchId: input.branchId,
+          branchName: truncateStr(input.branchName, FIELD_LIMITS.BRANCH_NAME_MAX),
+          categoryFilter: cleanCategoryFilter,
+          brandFilter: cleanBrandFilter,
+          auditedByUid: actor.id,
+          auditedByName: truncateStr(actor.nombreCompleto, FIELD_LIMITS.DISPLAY_NAME_MAX),
+          auditedByUsuario: truncateStr(normalizeUsername(actor.usuario || 'usuario'), FIELD_LIMITS.USERNAME_MAX),
+          totalProducts: normalizedItems.length,
+          totalSystemUnits,
+          totalCountedUnits,
+          discrepancyCount,
+          appliedAdjustment: shouldAdjust,
+          notes: cleanNotes,
+          items: normalizedItems,
+          createdAt: serverTimestamp(),
+        };
+
+        tx.set(auditRef, auditPayload);
+
+        const actionLabel = shouldAdjust
+          ? 'Auditoría con ajuste de inventario'
+          : 'Auditoría de solo registro';
+        tx.set(
+          logRef,
+          buildFirestoreAuditDoc({
+            userUid: actor.id,
+            userName: actor.nombreCompleto,
+            userUsuario: actor.usuario,
+            branchId: input.branchId,
+            branchName: input.branchName,
+            actionType: 'AUDITORIA_INVENTARIO',
+            description: `${actionLabel} ${assignedFolio} en ${input.branchName}: ${normalizedItems.length} SKU(s), sist: ${totalSystemUnits} u., conteo: ${totalCountedUnits} u., discrepancias: ${discrepancyCount}.${cleanNotes ? ` Nota: ${cleanNotes}` : ''}`,
+          })
+        );
+
+        createdAudit = {
+          ...auditPayload,
+          createdAt: new Date(),
+        };
+      });
+
+      if (!createdAudit) {
+        throw new Error('No se pudo registrar la auditoría de inventario.');
+      }
+      return createdAudit;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('auditoría') || msg.includes('2,500') || msg.includes('al menos 1')) {
+        throw err;
+      }
+      handleFirestoreError(err, OperationType.WRITE, `inventory_audits/${auditId}`);
+    }
+  },
 };
 
 const salesService: ISalesService = {
@@ -1024,17 +1275,43 @@ const salesService: ISalesService = {
 
           stockUpdates.push({ ref: prodRefs[i], stock: nextStock });
 
+          const isPromo = Boolean(line.isPromo);
+          const originalPrice = Math.max(0, Number(Number(freshData.price || 0).toFixed(2)));
+          const unitPrice = isPromo ? 0 : originalPrice;
+          const lineTotal = isPromo ? 0 : Number((unitPrice * line.quantity).toFixed(2));
+
           validatedItems.push({
             productId: line.productId,
             sku: freshData.sku,
             name: freshData.name,
             size: freshData.size,
             color: freshData.color,
-            unitPrice: freshData.price,
+            unitPrice,
+            originalPrice,
+            isPromo,
+            ...(line.promotionId
+              ? { promotionId: truncateStr(line.promotionId, 128) }
+              : {}),
             quantity: line.quantity,
-            lineTotal: Number((freshData.price * line.quantity).toFixed(2)),
+            lineTotal,
           });
         }
+
+        const serverSubtotal = Number(
+          validatedItems.reduce((sum, it) => sum + it.lineTotal, 0).toFixed(2)
+        );
+        const rawDiscountValue = Math.max(0, Number(input.discountValue || 0));
+        let serverDiscountAmount = 0;
+        if (serverSubtotal > 0) {
+          if (input.discountType === 'percent') {
+            serverDiscountAmount = Number(
+              ((serverSubtotal * Math.min(100, rawDiscountValue)) / 100).toFixed(2)
+            );
+          } else if (input.discountType === 'fixed') {
+            serverDiscountAmount = Number(Math.min(serverSubtotal, rawDiscountValue).toFixed(2));
+          }
+        }
+        const totalNum = Math.max(0, Number((serverSubtotal - serverDiscountAmount).toFixed(2)));
 
         if (counterSnap.exists()) {
           tx.update(counterRef, {
@@ -1057,7 +1334,6 @@ const salesService: ISalesService = {
           });
         }
 
-        const totalNum = Math.max(0, Number(Number(input.total || 0).toFixed(2)));
         let cashAmount = 0;
         let cardAmount = 0;
         let transferAmount = 0;
@@ -1119,10 +1395,10 @@ const salesService: ISalesService = {
           sellerName: truncateStr(actor.nombreCompleto, FIELD_LIMITS.DISPLAY_NAME_MAX),
           sellerUsuario: truncateStr(actor.usuario, FIELD_LIMITS.USERNAME_MAX),
           items: validatedItems,
-          subtotal: input.subtotal,
+          subtotal: serverSubtotal,
           discountType: input.discountType,
-          discountValue: input.discountValue,
-          discountAmount: input.discountAmount,
+          discountValue: input.discountType === 'none' ? 0 : rawDiscountValue,
+          discountAmount: serverDiscountAmount,
           total: totalNum,
           paymentMethod: input.paymentMethod,
           cashAmount,
@@ -1148,6 +1424,11 @@ const salesService: ISalesService = {
         tx.set(saleRef, salePayload);
 
         const totalUnits = validatedItems.reduce((sum, it) => sum + it.quantity, 0);
+        const promoUnits = validatedItems.reduce(
+          (sum, it) => sum + (it.isPromo ? it.quantity : 0),
+          0
+        );
+        const promoNote = promoUnits > 0 ? `, ${promoUnits} u. regalo/promo ($0.00)` : '';
         const refDetail =
           input.paymentMethod === 'Mixto'
             ? `Efec: ${formatCurrency(cashAmount)}, Tarj: ${formatCurrency(cardAmount)}, Transf: ${formatCurrency(transferAmount)}`
@@ -1161,7 +1442,7 @@ const salesService: ISalesService = {
             branchId: input.branchId,
             branchName: input.branchName,
             actionType: 'VENTA_REALIZADA',
-            description: `Ticket folio ${assignedFolio} emitido por ${formatCurrency(totalNum)} (${totalUnits} u., pago: ${input.paymentMethod}${refDetail ? `, ${refDetail}` : ''}${input.customer ? `, cliente: ${input.customer.nombreCompleto}` : ''}) en ${input.branchName}.`,
+            description: `Ticket folio ${assignedFolio} emitido por ${formatCurrency(totalNum)} (${totalUnits} u.${promoNote}, pago: ${input.paymentMethod}${refDetail ? `, ${refDetail}` : ''}${input.customer ? `, cliente: ${input.customer.nombreCompleto}` : ''}) en ${input.branchName}.`,
           })
         );
 
@@ -1830,8 +2111,12 @@ const layawayService: ILayawayService = {
     try {
       await runTransaction(db, async (tx) => {
         const prodRefs = input.items.map((l) => doc(db, 'products', l.productId));
-        const [counterSnap, ...prodSnaps] = await Promise.all([
+        const promoRef = input.appliedPromotionId
+          ? doc(db, 'promotions', input.appliedPromotionId)
+          : null;
+        const [counterSnap, promoSnap, ...prodSnaps] = await Promise.all([
           tx.get(counterRef),
+          promoRef ? tx.get(promoRef) : Promise.resolve(null),
           ...prodRefs.map((r) => tx.get(r)),
         ]);
 
@@ -1840,6 +2125,11 @@ const layawayService: ILayawayService = {
           : 0;
         const nextSequence = currentSeq + 1;
         generatedFolio = formatLayawayFolio(input.branchId, nextSequence);
+
+        const activePromo =
+          promoSnap && promoSnap.exists() && Boolean(promoSnap.data()?.active)
+            ? (promoSnap.data() as Promotion)
+            : null;
 
         const validatedItems: SaleItem[] = [];
         const stockUpdates: { ref: (typeof prodRefs)[number]; stock: StockMap }[] = [];
@@ -1866,16 +2156,64 @@ const layawayService: ILayawayService = {
             },
           });
 
+          const isPromo = Boolean(line.isPromo);
+          const originalPrice = Math.max(0, Number(Number(fresh.price || 0).toFixed(2)));
+          const unitPrice = isPromo ? 0 : originalPrice;
           validatedItems.push({
             productId: line.productId,
             sku: fresh.sku,
             name: fresh.name,
             size: fresh.size,
             color: fresh.color,
-            unitPrice: fresh.price,
+            unitPrice,
+            originalPrice,
+            isPromo,
+            ...(line.promotionId
+              ? { promotionId: truncateStr(line.promotionId, 128) }
+              : {}),
             quantity: line.quantity,
-            lineTotal: Number((fresh.price * line.quantity).toFixed(2)),
+            lineTotal: isPromo ? 0 : Number((unitPrice * line.quantity).toFixed(2)),
           });
+        }
+
+        if (
+          activePromo &&
+          activePromo.benefitType === 'package_price' &&
+          activePromo.packagePrice !== undefined
+        ) {
+          const targetSum = Math.max(0, Number(Number(activePromo.packagePrice).toFixed(2)));
+          const promoPaidIndices = validatedItems
+            .map((it, idx) => (!it.isPromo && it.promotionId === activePromo.id ? idx : -1))
+            .filter((idx) => idx >= 0);
+          const regularPaidSum = promoPaidIndices.reduce(
+            (sum, idx) => sum + validatedItems[idx].lineTotal,
+            0
+          );
+          if (promoPaidIndices.length > 0 && regularPaidSum > targetSum) {
+            const ratio = targetSum / regularPaidSum;
+            for (const idx of promoPaidIndices) {
+              const newLineTotal = Number((validatedItems[idx].lineTotal * ratio).toFixed(2));
+              validatedItems[idx].lineTotal = newLineTotal;
+              validatedItems[idx].unitPrice = Number(
+                (newLineTotal / validatedItems[idx].quantity).toFixed(2)
+              );
+            }
+            const scaledSum = promoPaidIndices.reduce(
+              (sum, idx) => sum + validatedItems[idx].lineTotal,
+              0
+            );
+            const diff = Number((targetSum - scaledSum).toFixed(2));
+            if (diff !== 0) {
+              const firstIdx = promoPaidIndices[0];
+              validatedItems[firstIdx].lineTotal = Math.max(
+                0,
+                Number((validatedItems[firstIdx].lineTotal + diff).toFixed(2))
+              );
+              validatedItems[firstIdx].unitPrice = Number(
+                (validatedItems[firstIdx].lineTotal / validatedItems[firstIdx].quantity).toFixed(2)
+              );
+            }
+          }
         }
 
         const freshTotal = Number(
@@ -2347,6 +2685,227 @@ const customerService: ICustomerService = {
   },
 };
 
+function sanitizeFirestorePromotionItems(items: PromotionItem[]): PromotionItem[] {
+  return items.slice(0, 30).map((it) => {
+    const base: PromotionItem = {
+      matchType: it.matchType === 'category' ? 'category' : 'product',
+      quantity: Math.min(100, Math.max(1, Math.floor(Number(it.quantity) || 1))),
+      isGift: Boolean(it.isGift),
+    };
+    if (base.matchType === 'product') {
+      if (it.productId) base.productId = truncateStr(it.productId, 128);
+      if (it.sku) base.sku = truncateStr(it.sku, FIELD_LIMITS.SKU_MAX);
+      if (it.productName) base.productName = truncateStr(it.productName, FIELD_LIMITS.PRODUCT_NAME_MAX);
+      if (it.category) base.category = truncateStr(it.category, FIELD_LIMITS.CATEGORY_MAX);
+    } else if (it.category) {
+      base.category = truncateStr(it.category, FIELD_LIMITS.CATEGORY_MAX);
+    }
+    return base;
+  });
+}
+
+const promotionService: IPromotionService = {
+  subscribePromotions(onData, onError) {
+    const q = query(
+      collection(db, 'promotions'),
+      orderBy('createdAt', 'desc'),
+      limit(500)
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        onData(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<Promotion, 'id'>),
+          }))
+        );
+      },
+      (err) => {
+        if (onError) {
+          onError(err);
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, 'promotions');
+      }
+    );
+  },
+
+  async createPromotion(input, actor) {
+    const promoId = generateId('promo');
+    const cleanName = truncateStr(input.name, FIELD_LIMITS.PROMO_NAME_MAX);
+    const cleanDesc = truncateStr(input.description || '', FIELD_LIMITS.PROMO_DESC_MAX);
+    const cleanItems = sanitizeFirestorePromotionItems(input.items);
+
+    const payload: Record<string, unknown> = {
+      id: promoId,
+      name: cleanName,
+      description: cleanDesc,
+      benefitType: input.benefitType,
+      active: Boolean(input.active),
+      items: cleanItems,
+      createdByUid: actor.id,
+      createdByName: truncateStr(actor.nombreCompleto, FIELD_LIMITS.DISPLAY_NAME_MAX),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (input.benefitType === 'package_price') {
+      payload.packagePrice = Math.max(0, Number(Number(input.packagePrice || 0).toFixed(2)));
+    }
+    if (input.startDate?.trim()) {
+      payload.startDate = truncateStr(input.startDate.trim(), FIELD_LIMITS.DATE_STR_MAX);
+    }
+    if (input.endDate?.trim()) {
+      payload.endDate = truncateStr(input.endDate.trim(), FIELD_LIMITS.DATE_STR_MAX);
+    }
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'promotions', promoId), payload);
+      batch.set(
+        doc(db, 'audit_logs', generateId('log')),
+        buildFirestoreAuditDoc({
+          userUid: actor.id,
+          userName: actor.nombreCompleto,
+          userUsuario: actor.usuario,
+          branchId: actor.sucursalAsignada || 'all',
+          branchName: 'General',
+          actionType: 'PROMOCION_CREADA',
+          description: `Promoción creada "${cleanName}" (${input.benefitType === 'package_price' ? `Paquete ${formatCurrency(Number(input.packagePrice || 0))}` : 'Artículos de regalo'}, ${cleanItems.length} regla(s)).`,
+        })
+      );
+      await batch.commit();
+
+      return {
+        id: promoId,
+        name: cleanName,
+        description: cleanDesc,
+        benefitType: input.benefitType,
+        ...(input.benefitType === 'package_price'
+          ? { packagePrice: Number(payload.packagePrice) }
+          : {}),
+        ...(payload.startDate ? { startDate: String(payload.startDate) } : {}),
+        ...(payload.endDate ? { endDate: String(payload.endDate) } : {}),
+        active: Boolean(input.active),
+        items: cleanItems,
+        createdByUid: actor.id,
+        createdByName: actor.nombreCompleto,
+      };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `promotions/${promoId}`);
+    }
+  },
+
+  async updatePromotion(existingPromotion, input, actor) {
+    const cleanName = truncateStr(input.name, FIELD_LIMITS.PROMO_NAME_MAX);
+    const cleanDesc = truncateStr(input.description || '', FIELD_LIMITS.PROMO_DESC_MAX);
+    const cleanItems = sanitizeFirestorePromotionItems(input.items);
+
+    const nextPackagePrice =
+      input.benefitType === 'package_price'
+        ? Math.max(0, Number(Number(input.packagePrice || 0).toFixed(2)))
+        : undefined;
+    const nextStartDate = input.startDate?.trim()
+      ? truncateStr(input.startDate.trim(), FIELD_LIMITS.DATE_STR_MAX)
+      : undefined;
+    const nextEndDate = input.endDate?.trim()
+      ? truncateStr(input.endDate.trim(), FIELD_LIMITS.DATE_STR_MAX)
+      : undefined;
+
+    const updateFields: Record<string, unknown> = {
+      name: cleanName,
+      description: cleanDesc,
+      benefitType: input.benefitType,
+      packagePrice: nextPackagePrice !== undefined ? nextPackagePrice : deleteField(),
+      startDate: nextStartDate !== undefined ? nextStartDate : deleteField(),
+      endDate: nextEndDate !== undefined ? nextEndDate : deleteField(),
+      active: Boolean(input.active),
+      items: cleanItems,
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'promotions', existingPromotion.id), updateFields);
+      batch.set(
+        doc(db, 'audit_logs', generateId('log')),
+        buildFirestoreAuditDoc({
+          userUid: actor.id,
+          userName: actor.nombreCompleto,
+          userUsuario: actor.usuario,
+          branchId: actor.sucursalAsignada || 'all',
+          branchName: 'General',
+          actionType: 'PROMOCION_EDITADA',
+          description: `Promoción actualizada "${cleanName}" (${input.active ? 'Activa' : 'Inactiva'}).`,
+        })
+      );
+      await batch.commit();
+
+      return {
+        ...existingPromotion,
+        name: cleanName,
+        description: cleanDesc,
+        benefitType: input.benefitType,
+        packagePrice: nextPackagePrice,
+        startDate: nextStartDate,
+        endDate: nextEndDate,
+        active: Boolean(input.active),
+        items: cleanItems,
+      };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `promotions/${existingPromotion.id}`);
+    }
+  },
+
+  async togglePromotion(promotion, active, actor) {
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'promotions', promotion.id), {
+        active,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(
+        doc(db, 'audit_logs', generateId('log')),
+        buildFirestoreAuditDoc({
+          userUid: actor.id,
+          userName: actor.nombreCompleto,
+          userUsuario: actor.usuario,
+          branchId: actor.sucursalAsignada || 'all',
+          branchName: 'General',
+          actionType: 'PROMOCION_EDITADA',
+          description: `Promoción "${promotion.name}" ${active ? 'activada' : 'desactivada'}.`,
+        })
+      );
+      await batch.commit();
+      return { ...promotion, active };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `promotions/${promotion.id}`);
+    }
+  },
+
+  async deletePromotion(promotion, actor) {
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'promotions', promotion.id));
+      batch.set(
+        doc(db, 'audit_logs', generateId('log')),
+        buildFirestoreAuditDoc({
+          userUid: actor.id,
+          userName: actor.nombreCompleto,
+          userUsuario: actor.usuario,
+          branchId: actor.sucursalAsignada || 'all',
+          branchName: 'General',
+          actionType: 'PROMOCION_ELIMINADA',
+          description: `Promoción eliminada "${promotion.name}".`,
+        })
+      );
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `promotions/${promotion.id}`);
+    }
+  },
+};
+
 export const firestoreDataProvider: IDataProvider = {
   mode: 'firestore',
   authService,
@@ -2354,5 +2913,6 @@ export const firestoreDataProvider: IDataProvider = {
   salesService,
   layawayService,
   customerService,
+  promotionService,
   logService,
 };

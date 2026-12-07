@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookmarkCheck,
   BookUser,
+  ClipboardCheck,
+  Gift,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -14,16 +16,18 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { customerService, inventoryService } from '../services/dataProvider';
+import { customerService, inventoryService, promotionService } from '../services/dataProvider';
 import { getInitials } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
-import { USER_ROLE_LABELS, type Customer, type Product } from '../types/boutique';
+import { USER_ROLE_LABELS, type Customer, type Product, type Promotion } from '../types/boutique';
 import { AdminDashboardView } from './AdminDashboardView';
+import { AuditsView } from './AuditsView';
 import { CatalogBranchesAdminView } from './CatalogBranchesAdminView';
 import { CustomersView } from './CustomersView';
 import { InventoryView } from './InventoryView';
 import { LayawaysView } from './LayawaysView';
 import { PosView } from './PosView';
+import { PromotionsView } from './PromotionsView';
 import { SettingsLogsView } from './SettingsLogsView';
 import { UsersView } from './UsersView';
 
@@ -33,6 +37,8 @@ type ModuleTab =
   | 'layaways'
   | 'customers'
   | 'inventory'
+  | 'promotions'
+  | 'audits'
   | 'catalog_branches'
   | 'users'
   | 'settings';
@@ -55,6 +61,8 @@ export function DashboardShell() {
   const [loadingProducts, setLoadingProducts] = useState(true);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loadingCustomers, setLoadingCustomers] = useState(true);
+  const [promotions, setPromotions] = useState<Promotion[]>([]);
+  const [loadingPromotions, setLoadingPromotions] = useState(true);
 
   const isAdmin = profile?.rol === 'admin';
   const canAccessPos = isAdmin || hasPermission('performSales');
@@ -66,6 +74,9 @@ export function DashboardShell() {
     hasPermission('addProduct') ||
     hasPermission('restockInventory') ||
     hasPermission('discardStock');
+  const canAccessPromotions =
+    isAdmin || canAccessPos || canAccessLayaways || canAccessInventory;
+  const canAccessAudits = canAccessInventory;
   const canReadProducts = canAccessPos || canAccessLayaways || canAccessInventory || isAdmin;
   const canReadCustomers = canAccessPos || canAccessLayaways || canAccessCustomers;
 
@@ -86,6 +97,12 @@ export function DashboardShell() {
     if (canAccessInventory) {
       items.push({ id: 'inventory', label: 'Inventario', icon: Package });
     }
+    if (canAccessPromotions) {
+      items.push({ id: 'promotions', label: 'Promociones', icon: Gift });
+    }
+    if (canAccessAudits) {
+      items.push({ id: 'audits', label: 'Auditorías', icon: ClipboardCheck });
+    }
     if (isAdmin) {
       items.push({
         id: 'catalog_branches',
@@ -100,7 +117,15 @@ export function DashboardShell() {
       icon: Settings,
     });
     return items;
-  }, [canAccessPos, canAccessLayaways, canAccessCustomers, canAccessInventory, isAdmin]);
+  }, [
+    canAccessPos,
+    canAccessLayaways,
+    canAccessCustomers,
+    canAccessInventory,
+    canAccessPromotions,
+    canAccessAudits,
+    isAdmin,
+  ]);
 
   useEffect(() => {
     if (!navItems.some((item) => item.id === activeTab)) {
@@ -151,6 +176,28 @@ export function DashboardShell() {
 
     return () => unsub();
   }, [profile?.id, canReadCustomers]);
+
+  useEffect(() => {
+    if (!profile || !canAccessPromotions) {
+      setPromotions([]);
+      setLoadingPromotions(false);
+      return;
+    }
+
+    setLoadingPromotions(true);
+    const unsub = promotionService.subscribePromotions(
+      (list) => {
+        setPromotions(list);
+        setLoadingPromotions(false);
+      },
+      (err) => {
+        setLoadingPromotions(false);
+        console.error(err);
+      }
+    );
+
+    return () => unsub();
+  }, [profile?.id, canAccessPromotions]);
 
   if (!profile) return null;
 
@@ -388,11 +435,16 @@ export function DashboardShell() {
               products={products}
               loadingProducts={loadingProducts}
               customers={customers}
+              promotions={promotions}
               onGoToInventory={canAccessInventory ? () => setActiveTab('inventory') : undefined}
             />
           )}
           {activeTab === 'layaways' && canAccessLayaways && (
-            <LayawaysView products={products} customers={customers} />
+            <LayawaysView
+              products={products}
+              customers={customers}
+              promotions={promotions}
+            />
           )}
           {activeTab === 'customers' && canAccessCustomers && (
             <CustomersView
@@ -403,6 +455,16 @@ export function DashboardShell() {
           )}
           {activeTab === 'inventory' && canAccessInventory && (
             <InventoryView products={products} loading={loadingProducts} />
+          )}
+          {activeTab === 'promotions' && canAccessPromotions && (
+            <PromotionsView
+              promotions={promotions}
+              loading={loadingPromotions}
+              products={products}
+            />
+          )}
+          {activeTab === 'audits' && canAccessAudits && (
+            <AuditsView products={products} loadingProducts={loadingProducts} />
           )}
           {activeTab === 'catalog_branches' && isAdmin && (
             <CatalogBranchesAdminView products={products} />

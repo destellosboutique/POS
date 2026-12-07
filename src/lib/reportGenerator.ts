@@ -453,7 +453,14 @@ export function buildReportData(params: {
     const itemsSummary =
       s.items.length > 0
         ? s.items
-            .map((it) => `${it.quantity}× ${it.name}${it.size ? ` (${it.size})` : ''}`)
+            .map((it) => {
+              const isPromoItem = Boolean(
+                it.isPromo || (it.unitPrice === 0 && (it.originalPrice || 0) > 0)
+              );
+              return `${it.quantity}× ${it.name}${it.size ? ` (${it.size})` : ''}${
+                isPromoItem ? ' [PROMO / REGALO ($0.00)]' : ''
+              }`;
+            })
             .join(', ')
         : '—';
 

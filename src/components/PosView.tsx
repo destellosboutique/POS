@@ -6,6 +6,7 @@ import {
   Barcode,
   CheckCircle2,
   CreditCard,
+  Gift,
   Layers,
   Minus,
   Plus,
@@ -40,6 +41,7 @@ import {
   type DiscountType,
   type PaymentMethod,
   type Product,
+  type Promotion,
   type RefundMethod,
   type Sale,
   type SaleReturn,
@@ -47,6 +49,11 @@ import {
 import { CashRegisterTab } from './CashRegisterTab';
 import { CustomerQuickModal } from './CustomerQuickModal';
 import { DatePickerInput, getLocalIsoDate } from './DatePickerInput';
+import {
+  PromotionSelectorModal,
+  type ResolvedPromotionItem,
+} from './PromotionSelectorModal';
+import { getPromotionValidityStatus } from './PromotionsView';
 import { ThermalTicketModal } from './ThermalTicketModal';
 
 function round2(value: number): number {
@@ -57,18 +64,26 @@ interface PosViewProps {
   products: Product[];
   loadingProducts: boolean;
   customers: Customer[];
+  promotions?: Promotion[];
   onGoToInventory?: () => void;
 }
 
 interface CartLine {
   product: Product;
   quantity: number;
+  isPromo?: boolean;
+  promotionId?: string;
+}
+
+function getCartLineKey(line: { product: Product; isPromo?: boolean }): string {
+  return `${line.product.id}::${line.isPromo ? 'promo' : 'std'}`;
 }
 
 export function PosView({
   products,
   loadingProducts,
   customers,
+  promotions = [],
   onGoToInventory,
 }: PosViewProps) {
   const { profile, branches, branchIds, operatingScope, getBranchName } = useAuth();
@@ -83,6 +98,8 @@ export function PosView({
   const [barcodeInput, setBarcodeInput] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [cart, setCart] = useState<CartLine[]>([]);
+  const [showPromoModal, setShowPromoModal] = useState(false);
+  const [appliedPromotion, setAppliedPromotion] = useState<Promotion | null>(null);
 
   const [discountType, setDiscountType] = useState<DiscountType>('none');
   const [discountInput, setDiscountInput] = useState('');
@@ -161,19 +178,26 @@ export function PosView({
 
   // Adjust cart quantities if admin switches active branch
   useEffect(() => {
-    setCart((prev) =>
-      prev
+    setCart((prev) => {
+      const remainingByProduct = new Map<string, number>();
+      return prev
         .map((line) => {
           const freshProduct = products.find((p) => p.id === line.product.id) || line.product;
           const avail = freshProduct.stock?.[activeBranch] ?? 0;
-          if (avail <= 0) return null;
+          const usedSoFar = remainingByProduct.get(freshProduct.id) ?? 0;
+          const left = Math.max(0, avail - usedSoFar);
+          if (left <= 0) return null;
+          const clampedQty = Math.min(line.quantity, left);
+          remainingByProduct.set(freshProduct.id, usedSoFar + clampedQty);
           return {
             product: freshProduct,
-            quantity: Math.min(line.quantity, avail),
-          };
+            quantity: clampedQty,
+            isPromo: Boolean(line.isPromo),
+            ...(line.promotionId ? { promotionId: line.promotionId } : {}),
+          } as CartLine;
         })
-        .filter((x): x is CartLine => x !== null)
-    );
+        .filter((x): x is CartLine => x !== null);
+    });
   }, [activeBranch, products]);
 
   // Subscribe to sales in real time
@@ -256,7 +280,22 @@ export function PosView({
   }, [products, searchTerm]);
 
   const subtotal = useMemo(
-    () => cart.reduce((acc, line) => acc + line.product.price * line.quantity, 0),
+    () =>
+      cart.reduce(
+        (acc, line) => acc + (line.isPromo ? 0 : line.product.price) * line.quantity,
+        0
+      ),
+    [cart]
+  );
+
+  const promoSavings = useMemo(
+    () =>
+      round2(
+        cart.reduce(
+          (acc, line) => acc + (line.isPromo ? line.product.price * line.quantity : 0),
+          0
+        )
+      ),
     [cart]
   );
 
@@ -264,6 +303,19 @@ export function PosView({
     () => cart.reduce((acc, line) => acc + line.quantity, 0),
     [cart]
   );
+
+  const validPromotionsCount = useMemo(
+    () => promotions.filter((p) => getPromotionValidityStatus(p).isCurrentlyValid).length,
+    [promotions]
+  );
+
+  const existingQtyByProductId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const line of cart) {
+      map.set(line.product.id, (map.get(line.product.id) || 0) + line.quantity);
+    }
+    return map;
+  }, [cart]);
 
   const discountVal = Math.max(0, Number(discountInput) || 0);
   const discountAmount = useMemo(() => {
@@ -355,6 +407,8 @@ export function PosView({
           size: string;
           color: string;
           unitPrice: number;
+          originalPrice?: number;
+          isPromo?: boolean;
           purchasedQty: number;
           alreadyReturnedQty: number;
           remainingQty: number;
@@ -417,6 +471,9 @@ export function PosView({
       const key = String(item.id ?? `${item.productId}_${idx}`);
       const alreadyReturnedQty = Math.min(item.quantity, returnedByIndex.get(idx) || 0);
       const remainingQty = Math.max(0, item.quantity - alreadyReturnedQty);
+      const unitPrice = Number(item.unitPrice) || 0;
+      const originalPrice = Number(item.originalPrice ?? item.unitPrice ?? 0) || 0;
+      const isPromo = Boolean(item.isPromo || (unitPrice === 0 && originalPrice > 0));
       return {
         key,
         itemIndex: idx,
@@ -426,7 +483,9 @@ export function PosView({
         name: item.name,
         size: item.size,
         color: item.color,
-        unitPrice: Number(item.unitPrice) || 0,
+        unitPrice,
+        originalPrice,
+        isPromo,
         purchasedQty: Number(item.quantity) || 0,
         alreadyReturnedQty,
         remainingQty,
@@ -491,6 +550,10 @@ export function PosView({
     if (itemsSubtotal <= 0) {
       finalTotalRefund = 0;
       isValidRefund = false;
+      if (selectedUnits > 0) {
+        refundValidationError =
+          'Las prendas seleccionadas fueron de regalo/promoción ($0.00). Selecciona una prenda con importe pagado o cancela el ticket.';
+      }
     } else if (returnRefundMode === 'percent') {
       const trimmedPct = returnRefundPercentInput.trim();
       const parsedPct = Number(trimmedPct);
@@ -579,8 +642,10 @@ export function PosView({
       return false;
     }
 
-    const existing = cart.find((c) => c.product.id === product.id);
-    if (existing && existing.quantity >= avail) {
+    const totalInCart = cart
+      .filter((c) => c.product.id === product.id)
+      .reduce((sum, c) => sum + c.quantity, 0);
+    if (totalInCart >= avail) {
       showScanFeedback(
         'error',
         `Stock máximo alcanzado para "${product.name}" (${avail} u. en ${getBranchName(activeBranch)}).`
@@ -588,21 +653,27 @@ export function PosView({
       return false;
     }
 
+    const existingStd = cart.find((c) => c.product.id === product.id && !c.isPromo);
     setCart((prev) => {
-      const idx = prev.findIndex((c) => c.product.id === product.id);
+      const currentTotal = prev
+        .filter((c) => c.product.id === product.id)
+        .reduce((sum, c) => sum + c.quantity, 0);
+      if (currentTotal >= avail) return prev;
+      const idx = prev.findIndex((c) => c.product.id === product.id && !c.isPromo);
       if (idx >= 0) {
         const line = prev[idx];
-        if (line.quantity >= avail) return prev;
         const next = [...prev];
-        next[idx] = { product, quantity: line.quantity + 1 };
+        next[idx] = { ...line, product, quantity: line.quantity + 1 };
         return next;
       }
-      return [...prev, { product, quantity: 1 }];
+      return [...prev, { product, quantity: 1, isPromo: false }];
     });
 
     showScanFeedback(
       'success',
-      existing ? `+1 ${product.name} agregado al carrito.` : `"${product.name}" agregado al carrito.`
+      existingStd
+        ? `+1 ${product.name} agregado al carrito.`
+        : `"${product.name}" agregado al carrito.`
     );
     return true;
   };
@@ -657,6 +728,7 @@ export function PosView({
       !completedSale &&
       !completedReturn &&
       !showQuickCustomerModal &&
+      !showPromoModal &&
       !cancelSaleTarget &&
       !scannedDetailProduct &&
       !isPrintingClosure,
@@ -674,25 +746,116 @@ export function PosView({
     barcodeRef.current?.focus();
   };
 
-  const updateCartQty = (productId: string, delta: number) => {
+  const updateCartQty = (lineKey: string, delta: number) => {
+    const target = cart.find((line) => getCartLineKey(line) === lineKey);
+    if (!target) return;
+    const avail = target.product.stock?.[activeBranch] ?? 0;
+    const otherQty = cart
+      .filter((l) => l.product.id === target.product.id && getCartLineKey(l) !== lineKey)
+      .reduce((sum, l) => sum + l.quantity, 0);
+
+    if (delta > 0 && otherQty + target.quantity + delta > avail) {
+      showScanFeedback(
+        'error',
+        `Solo hay ${avail} unidades disponibles en ${getBranchName(activeBranch)}.`
+      );
+      return;
+    }
+
     setCart((prev) =>
       prev
         .map((line) => {
-          if (line.product.id !== productId) return line;
-          const avail = line.product.stock?.[activeBranch] ?? 0;
+          if (getCartLineKey(line) !== lineKey) return line;
           const nextQty = line.quantity + delta;
           if (nextQty <= 0) return null;
-          if (nextQty > avail) {
-            showScanFeedback(
-              'error',
-              `Solo hay ${avail} unidades disponibles en ${getBranchName(activeBranch)}.`
-            );
-            return line;
-          }
+          if (otherQty + nextQty > avail) return line;
           return { ...line, quantity: nextQty };
         })
         .filter((x): x is CartLine => x !== null)
     );
+  };
+
+  const toggleCartItemPromo = (lineKey: string) => {
+    setCart((prev) => {
+      const idx = prev.findIndex((line) => getCartLineKey(line) === lineKey);
+      if (idx < 0) return prev;
+      const line = prev[idx];
+      const toggledIsPromo = !line.isPromo;
+      const oppositeIdx = prev.findIndex(
+        (other, i) =>
+          i !== idx &&
+          other.product.id === line.product.id &&
+          Boolean(other.isPromo) === toggledIsPromo
+      );
+      if (oppositeIdx >= 0) {
+        const next = [...prev];
+        next[oppositeIdx] = {
+          ...next[oppositeIdx],
+          quantity: next[oppositeIdx].quantity + line.quantity,
+        };
+        next.splice(idx, 1);
+        return next;
+      }
+      const next = [...prev];
+      next[idx] = {
+        ...line,
+        isPromo: toggledIsPromo,
+        promotionId: toggledIsPromo ? line.promotionId : undefined,
+      };
+      return next;
+    });
+  };
+
+  const handleApplyPromotionPackage = ({
+    promotion,
+    resolvedItems,
+  }: {
+    promotion: Promotion;
+    resolvedItems: ResolvedPromotionItem[];
+  }) => {
+    setCart((prev) => {
+      const next = [...prev];
+      for (const item of resolvedItems) {
+        const existingIdx = next.findIndex(
+          (line) => line.product.id === item.product.id && Boolean(line.isPromo) === item.isGift
+        );
+        if (existingIdx >= 0) {
+          next[existingIdx] = {
+            ...next[existingIdx],
+            product: item.product,
+            quantity: next[existingIdx].quantity + item.quantity,
+            promotionId: promotion.id,
+          };
+        } else {
+          next.push({
+            product: item.product,
+            quantity: item.quantity,
+            isPromo: item.isGift,
+            promotionId: promotion.id,
+          });
+        }
+      }
+      return next;
+    });
+
+    setAppliedPromotion(promotion);
+    if (promotion.benefitType === 'package_price' && promotion.packagePrice !== undefined) {
+      const nonGiftRegularSum = round2(
+        resolvedItems
+          .filter((r) => !r.isGift)
+          .reduce((sum, r) => sum + r.product.price * r.quantity, 0)
+      );
+      const packageDiscount = Math.max(0, round2(nonGiftRegularSum - promotion.packagePrice));
+      if (packageDiscount > 0) {
+        const existingFixed =
+          discountType === 'fixed' ? Math.max(0, Number(discountInput) || 0) : 0;
+        setDiscountType('fixed');
+        setDiscountInput(String(round2(existingFixed + packageDiscount)));
+      }
+    }
+
+    setShowPromoModal(false);
+    showScanFeedback('success', `Paquete "${promotion.name}" agregado al carrito.`);
   };
 
   const total = Math.max(0, round2(subtotal - discountAmount));
@@ -816,6 +979,8 @@ export function PosView({
             productId: line.product.id,
             productName: line.product.name,
             quantity: line.quantity,
+            isPromo: Boolean(line.isPromo),
+            ...(line.promotionId ? { promotionId: line.promotionId } : {}),
           })),
           subtotal: round2(subtotal),
           discountType,
@@ -849,6 +1014,7 @@ export function PosView({
       );
 
       setCart([]);
+      setAppliedPromotion(null);
       setDiscountType('none');
       setDiscountInput('');
       setCashReceivedInput('');
@@ -1391,15 +1557,31 @@ export function PosView({
                                     return (
                                       <tr key={row.key}>
                                         <td className="py-2.5 px-3">
-                                          <div className="font-medium text-stone-900 dark:text-zinc-100">
-                                            {row.name}
+                                          <div className="font-medium text-stone-900 dark:text-zinc-100 flex flex-wrap items-center gap-1.5">
+                                            <span>{row.name}</span>
+                                            {row.isPromo && (
+                                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+                                                REGALO $0.00
+                                              </span>
+                                            )}
                                           </div>
                                           <div className="text-[11px] font-mono-tabular text-stone-500 dark:text-zinc-400">
                                             {row.sku} · {row.size} · {row.color}
                                           </div>
                                         </td>
                                         <td className="py-2.5 px-3 text-right font-mono-tabular whitespace-nowrap">
-                                          {formatCurrency(row.unitPrice)}
+                                          {row.isPromo && (row.originalPrice || 0) > 0 ? (
+                                            <div>
+                                              <div className="line-through text-[10px] text-stone-400 dark:text-zinc-500">
+                                                {formatCurrency(row.originalPrice || 0)}
+                                              </div>
+                                              <div className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                                {formatCurrency(row.unitPrice)}
+                                              </div>
+                                            </div>
+                                          ) : (
+                                            formatCurrency(row.unitPrice)
+                                          )}
                                         </td>
                                         <td className="py-2.5 px-3 text-center font-mono-tabular">
                                           {row.purchasedQty}
@@ -2079,6 +2261,19 @@ export function PosView({
                   >
                     Enfocar lector
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPromoModal(true)}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/30 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Gift className="w-3.5 h-3.5" />
+                    <span>Aplicar Promoción</span>
+                    {validPromotionsCount > 0 && (
+                      <span className="font-mono-tabular text-[11px] font-bold">
+                        ({validPromotionsCount})
+                      </span>
+                    )}
+                  </button>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-zinc-400">
@@ -2218,8 +2413,7 @@ export function PosView({
                       <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80 text-sm">
                         {filteredProducts.slice(0, 30).map((product) => {
                           const localStock = product.stock?.[activeBranch] ?? 0;
-                          const inCartQty =
-                            cart.find((c) => c.product.id === product.id)?.quantity ?? 0;
+                          const inCartQty = existingQtyByProductId.get(product.id) ?? 0;
                           const disabled = localStock <= 0 || inCartQty >= localStock;
                           return (
                             <tr
@@ -2290,13 +2484,33 @@ export function PosView({
                 {cart.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setCart([])}
+                    onClick={() => {
+                      setCart([]);
+                      setAppliedPromotion(null);
+                    }}
                     className="text-xs text-stone-500 hover:text-red-600 dark:text-zinc-400 dark:hover:text-red-400 cursor-pointer shrink-0"
                   >
                     Vaciar
                   </button>
                 )}
               </div>
+
+              {appliedPromotion && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 text-xs">
+                  <div className="flex items-center gap-1.5 min-w-0 text-emerald-800 dark:text-emerald-300">
+                    <Gift className="w-3.5 h-3.5 shrink-0" />
+                    <span className="font-medium truncate">Paquete: {appliedPromotion.name}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAppliedPromotion(null)}
+                    className="text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-200 cursor-pointer shrink-0"
+                    aria-label="Ocultar etiqueta de paquete"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {cart.length === 0 ? (
                 <div className="py-8 text-center text-sm text-stone-500 dark:text-zinc-400">
@@ -2305,25 +2519,70 @@ export function PosView({
               ) : (
                 <div className="space-y-3">
                   {cart.map((line) => {
+                    const lineKey = getCartLineKey(line);
                     const avail = line.product.stock?.[activeBranch] ?? 0;
+                    const totalProductQty = existingQtyByProductId.get(line.product.id) ?? line.quantity;
+                    const isPromo = Boolean(line.isPromo);
                     return (
                       <div
-                        key={line.product.id}
-                        className="flex items-start justify-between gap-3 py-2.5 border-b border-stone-100 dark:border-zinc-800/80 last:border-b-0"
+                        key={lineKey}
+                        className={`flex items-start justify-between gap-3 py-2.5 border-b border-stone-100 dark:border-zinc-800/80 last:border-b-0 ${
+                          isPromo
+                            ? 'rounded-lg bg-emerald-50/70 dark:bg-emerald-950/25 px-2.5 -mx-1 border border-emerald-200/80 dark:border-emerald-900/50'
+                            : ''
+                        }`}
                       >
                         <div className="min-w-0 flex-1">
-                          <p className="text-sm font-medium text-stone-900 dark:text-zinc-100 truncate">
-                            {line.product.name}
-                          </p>
-                          <p className="text-xs text-stone-500 dark:text-zinc-400 font-mono-tabular">
-                            {formatCurrency(line.product.price)} c/u · Disp: {avail}
-                          </p>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <p className="text-sm font-medium text-stone-900 dark:text-zinc-100 truncate">
+                              {line.product.name}
+                            </p>
+                            {isPromo && (
+                              <span className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-700 dark:bg-emerald-600 text-white text-[10px] font-semibold tracking-wide">
+                                PROMO / REGALO
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono-tabular">
+                            {isPromo ? (
+                              <>
+                                <span className="line-through text-stone-400 dark:text-zinc-500">
+                                  {formatCurrency(line.product.price)}
+                                </span>
+                                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                  {formatCurrency(0)} c/u
+                                </span>
+                              </>
+                            ) : (
+                              <span className="text-stone-500 dark:text-zinc-400">
+                                {formatCurrency(line.product.price)} c/u
+                              </span>
+                            )}
+                            <span className="text-stone-400 dark:text-zinc-500">· Disp: {avail}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => toggleCartItemPromo(lineKey)}
+                            title={
+                              isPromo
+                                ? 'Quitar regalo / promoción y cobrar precio normal'
+                                : 'Marcar como regalo / promoción ($0.00 sin modificar catálogo)'
+                            }
+                            className={`mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors cursor-pointer ${
+                              isPromo
+                                ? 'border-emerald-300 dark:border-emerald-800 bg-white dark:bg-zinc-900 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/50'
+                                : 'border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 text-stone-600 dark:text-zinc-300 hover:border-amber-400 hover:text-amber-800 dark:hover:text-amber-300'
+                            }`}
+                          >
+                            <Gift className="w-3 h-3" />
+                            <span>{isPromo ? 'Quitar regalo' : 'Regalo / Promoción'}</span>
+                          </button>
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            onClick={() => updateCartQty(line.product.id, -1)}
+                            onClick={() => updateCartQty(lineKey, -1)}
                             className="w-7 h-7 rounded-md border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
                             aria-label="Disminuir cantidad"
                           >
@@ -2334,8 +2593,8 @@ export function PosView({
                           </span>
                           <button
                             type="button"
-                            disabled={line.quantity >= avail}
-                            onClick={() => updateCartQty(line.product.id, 1)}
+                            disabled={totalProductQty >= avail}
+                            onClick={() => updateCartQty(lineKey, 1)}
                             className="w-7 h-7 rounded-md border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
                             aria-label="Aumentar cantidad"
                           >
@@ -2343,7 +2602,7 @@ export function PosView({
                           </button>
                           <button
                             type="button"
-                            onClick={() => updateCartQty(line.product.id, -line.quantity)}
+                            onClick={() => updateCartQty(lineKey, -line.quantity)}
                             className="p-1.5 text-stone-400 hover:text-red-600 dark:text-zinc-500 dark:hover:text-red-400 cursor-pointer"
                             aria-label="Quitar del carrito"
                           >
@@ -2407,6 +2666,12 @@ export function PosView({
                   <span>Subtotal</span>
                   <span className="font-mono-tabular">{formatCurrency(subtotal)}</span>
                 </div>
+                {promoSavings > 0 && (
+                  <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
+                    <span>Regalos / Promociones</span>
+                    <span className="font-mono-tabular">-{formatCurrency(promoSavings)}</span>
+                  </div>
+                )}
                 {discountAmount > 0 && (
                   <div className="flex justify-between text-amber-700 dark:text-amber-400">
                     <span>Descuento</span>
@@ -2763,7 +3028,11 @@ export function PosView({
                         <p className="text-emerald-700 dark:text-emerald-400 font-sans">
                           Importe cubierto correctamente.
                         </p>
-                      ) : null}
+                      ) : (
+                        <p className="text-emerald-700 dark:text-emerald-400 font-sans">
+                          Venta promocional ($0.00) lista para emitir.
+                        </p>
+                      )}
                     </div>
                   </div>
                 )}
@@ -2928,6 +3197,18 @@ export function PosView({
               `Cliente "${created.nombreCompleto}" registrado y vinculado a la venta.`
             );
           }}
+        />
+      )}
+
+      {showPromoModal && (
+        <PromotionSelectorModal
+          promotions={promotions}
+          products={products}
+          activeBranch={activeBranch}
+          branchName={getBranchName(activeBranch)}
+          existingQtyByProductId={existingQtyByProductId}
+          onApply={handleApplyPromotionPackage}
+          onClose={() => setShowPromoModal(false)}
         />
       )}
 

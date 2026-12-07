@@ -194,6 +194,12 @@ export function formatSaleReturnFolio(branchId: BranchId, sequence: number): str
   return `DEV-${prefix}-${padded}`;
 }
 
+export function formatInventoryAuditFolio(branchId: BranchId, sequence: number): string {
+  const prefix = getBranchFolioPrefix(branchId);
+  const padded = String(Math.max(1, Math.floor(sequence))).padStart(5, '0');
+  return `AUD-${prefix}-${padded}`;
+}
+
 function roundCurrency(val: number): number {
   return Number((Number.isFinite(val) ? val : 0).toFixed(2));
 }

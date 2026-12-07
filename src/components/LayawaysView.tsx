@@ -6,6 +6,7 @@ import {
   BookmarkCheck,
   CreditCard,
   Eye,
+  Gift,
   Minus,
   PackageCheck,
   Plus,
@@ -38,16 +39,23 @@ import {
   type LayawayStatus,
   type PaymentMethod,
   type Product,
+  type Promotion,
 } from '../types/boutique';
 import { CustomerQuickModal } from './CustomerQuickModal';
+import {
+  PromotionSelectorModal,
+  type ResolvedPromotionItem,
+} from './PromotionSelectorModal';
+import { getPromotionValidityStatus } from './PromotionsView';
 import { ThermalTicketModal } from './ThermalTicketModal';
 
 interface LayawaysViewProps {
   products: Product[];
   customers: Customer[];
+  promotions?: Promotion[];
 }
 
-export function LayawaysView({ products, customers }: LayawaysViewProps) {
+export function LayawaysView({ products, customers, promotions = [] }: LayawaysViewProps) {
   const {
     profile,
     branches,
@@ -468,6 +476,7 @@ export function LayawaysView({ products, customers }: LayawaysViewProps) {
           activeBranch={activeBranch}
           products={products}
           customers={customers}
+          promotions={promotions}
           onClose={() => setShowCreateModal(false)}
           onCreated={(folio, initialPaymentReceipt) => {
             setShowCreateModal(false);
@@ -539,10 +548,22 @@ export function LayawaysView({ products, customers }: LayawaysViewProps) {
   );
 }
 
+interface LayawayDraftLine {
+  product: Product;
+  quantity: number;
+  isPromo?: boolean;
+  promotionId?: string;
+}
+
+function getDraftLineKey(line: { product: Product; isPromo?: boolean }): string {
+  return `${line.product.id}::${line.isPromo ? 'promo' : 'std'}`;
+}
+
 interface CreateLayawayModalProps {
   activeBranch: BranchId;
   products: Product[];
   customers: Customer[];
+  promotions?: Promotion[];
   onClose: () => void;
   onCreated: (
     folio: string,
@@ -554,6 +575,7 @@ function CreateLayawayModal({
   activeBranch,
   products,
   customers,
+  promotions = [],
   onClose,
   onCreated,
 }: CreateLayawayModalProps) {
@@ -567,7 +589,9 @@ function CreateLayawayModal({
 
   const [barcodeInput, setBarcodeInput] = useState('');
   const [productSearch, setProductSearch] = useState('');
-  const [items, setItems] = useState<{ product: Product; quantity: number }[]>([]);
+  const [items, setItems] = useState<LayawayDraftLine[]>([]);
+  const [showPromoModal, setShowPromoModal] = useState(false);
+  const [appliedPromotion, setAppliedPromotion] = useState<Promotion | null>(null);
 
   const [initialDepositInput, setInitialDepositInput] = useState('0');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Efectivo');
@@ -578,6 +602,19 @@ function CreateLayawayModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const barcodeRef = useRef<HTMLInputElement>(null);
+
+  const validPromotionsCount = useMemo(
+    () => promotions.filter((p) => getPromotionValidityStatus(p).isCurrentlyValid).length,
+    [promotions]
+  );
+
+  const existingQtyByProductId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const line of items) {
+      map.set(line.product.id, (map.get(line.product.id) || 0) + line.quantity);
+    }
+    return map;
+  }, [items]);
 
   const filteredCustomers = useMemo(() => {
     const q = customerSearch.trim().toLowerCase();
@@ -612,13 +649,40 @@ function CreateLayawayModal({
       .slice(0, 40);
   }, [products, productSearch]);
 
-  const total = useMemo(
-    () =>
-      Number(
-        items.reduce((sum, line) => sum + line.product.price * line.quantity, 0).toFixed(2)
-      ),
-    [items]
-  );
+  const layawayPricing = useMemo(() => {
+    const lineTotals = items.map((line) =>
+      line.isPromo ? 0 : Number((line.product.price * line.quantity).toFixed(2))
+    );
+
+    if (
+      appliedPromotion &&
+      appliedPromotion.benefitType === 'package_price' &&
+      appliedPromotion.packagePrice !== undefined
+    ) {
+      const targetSum = Math.max(0, Number(appliedPromotion.packagePrice.toFixed(2)));
+      const promoPaidIndices = items
+        .map((it, idx) => (!it.isPromo && it.promotionId === appliedPromotion.id ? idx : -1))
+        .filter((idx) => idx >= 0);
+      const regularPaidSum = promoPaidIndices.reduce((sum, idx) => sum + lineTotals[idx], 0);
+      if (promoPaidIndices.length > 0 && regularPaidSum > targetSum) {
+        const ratio = targetSum / regularPaidSum;
+        for (const idx of promoPaidIndices) {
+          lineTotals[idx] = Number((lineTotals[idx] * ratio).toFixed(2));
+        }
+        const scaledSum = promoPaidIndices.reduce((sum, idx) => sum + lineTotals[idx], 0);
+        const diff = Number((targetSum - scaledSum).toFixed(2));
+        if (diff !== 0) {
+          const firstIdx = promoPaidIndices[0];
+          lineTotals[firstIdx] = Math.max(0, Number((lineTotals[firstIdx] + diff).toFixed(2)));
+        }
+      }
+    }
+
+    const totalVal = Number(lineTotals.reduce((sum, v) => sum + v, 0).toFixed(2));
+    return { lineTotals, total: totalVal };
+  }, [items, appliedPromotion]);
+
+  const total = layawayPricing.total;
 
   if (!profile) return null;
 
@@ -630,23 +694,62 @@ function CreateLayawayModal({
       return false;
     }
 
-    const existing = items.find((l) => l.product.id === product.id);
-    if (existing && existing.quantity >= avail) {
+    const totalSelected = existingQtyByProductId.get(product.id) || 0;
+    if (totalSelected >= avail) {
       setError(`Solo hay ${avail} unidades disponibles de "${product.name}" en ${branchName}.`);
       return false;
     }
 
     setItems((prev) => {
-      const idx = prev.findIndex((l) => l.product.id === product.id);
+      const currentTotal = prev
+        .filter((l) => l.product.id === product.id)
+        .reduce((sum, l) => sum + l.quantity, 0);
+      if (currentTotal >= avail) return prev;
+      const idx = prev.findIndex((l) => l.product.id === product.id && !l.isPromo);
       if (idx >= 0) {
-        if (prev[idx].quantity >= avail) return prev;
         const next = [...prev];
-        next[idx] = { product, quantity: prev[idx].quantity + 1 };
+        next[idx] = { ...prev[idx], product, quantity: prev[idx].quantity + 1 };
         return next;
       }
-      return [...prev, { product, quantity: 1 }];
+      return [...prev, { product, quantity: 1, isPromo: false }];
     });
     return true;
+  };
+
+  const handleApplyPromotionPackage = ({
+    promotion,
+    resolvedItems,
+  }: {
+    promotion: Promotion;
+    resolvedItems: ResolvedPromotionItem[];
+  }) => {
+    setError(null);
+    setItems((prev) => {
+      const next = [...prev];
+      for (const item of resolvedItems) {
+        const existingIdx = next.findIndex(
+          (l) => l.product.id === item.product.id && Boolean(l.isPromo) === item.isGift
+        );
+        if (existingIdx >= 0) {
+          next[existingIdx] = {
+            ...next[existingIdx],
+            product: item.product,
+            quantity: next[existingIdx].quantity + item.quantity,
+            promotionId: promotion.id,
+          };
+        } else {
+          next.push({
+            product: item.product,
+            quantity: item.quantity,
+            isPromo: item.isGift,
+            promotionId: promotion.id,
+          });
+        }
+      }
+      return next;
+    });
+    setAppliedPromotion(promotion);
+    setShowPromoModal(false);
   };
 
   const processLayawayScan = (rawCode: string) => {
@@ -675,7 +778,7 @@ function CreateLayawayModal({
   };
 
   useBarcodeScanner({
-    enabled: hardware.globalScannerEnabled && !showQuickCustomerModal,
+    enabled: hardware.globalScannerEnabled && !showQuickCustomerModal && !showPromoModal,
     onScan: processLayawayScan,
   });
 
@@ -690,18 +793,24 @@ function CreateLayawayModal({
     barcodeRef.current?.focus();
   };
 
-  const updateItemQty = (productId: string, delta: number) => {
+  const updateItemQty = (lineKey: string, delta: number) => {
+    const target = items.find((line) => getDraftLineKey(line) === lineKey);
+    if (!target) return;
+    const avail = target.product.stock?.[activeBranch] ?? 0;
+    const otherQty = items
+      .filter((l) => l.product.id === target.product.id && getDraftLineKey(l) !== lineKey)
+      .reduce((sum, l) => sum + l.quantity, 0);
+
     setItems((prev) =>
       prev
         .map((line) => {
-          if (line.product.id !== productId) return line;
-          const avail = line.product.stock?.[activeBranch] ?? 0;
+          if (getDraftLineKey(line) !== lineKey) return line;
           const nextQty = line.quantity + delta;
           if (nextQty <= 0) return null;
-          if (nextQty > avail) return line;
+          if (otherQty + nextQty > avail) return line;
           return { ...line, quantity: nextQty };
         })
-        .filter((x): x is { product: Product; quantity: number } => x !== null)
+        .filter((x): x is LayawayDraftLine => x !== null)
     );
   };
 
@@ -751,7 +860,10 @@ function CreateLayawayModal({
             productId: l.product.id,
             productName: l.product.name,
             quantity: l.quantity,
+            isPromo: Boolean(l.isPromo),
+            ...(l.promotionId ? { promotionId: l.promotionId } : {}),
           })),
+          ...(appliedPromotion ? { appliedPromotionId: appliedPromotion.id } : {}),
           initialDeposit: parsedDeposit,
           paymentMethod,
           cashReceived: parsedCashReceived,
@@ -886,9 +998,24 @@ function CreateLayawayModal({
             {/* Step 2: Select Products */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
               <div className="lg:col-span-7 space-y-3">
-                <label className="block text-xs font-semibold text-stone-800 dark:text-zinc-200">
-                  2. Seleccionar prendas de {branchName} *
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-stone-800 dark:text-zinc-200">
+                    2. Seleccionar prendas de {branchName} *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowPromoModal(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/30 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 cursor-pointer"
+                  >
+                    <Gift className="w-3.5 h-3.5" />
+                    <span>Aplicar Promoción</span>
+                    {validPromotionsCount > 0 && (
+                      <span className="font-mono-tabular text-[11px] font-bold">
+                        ({validPromotionsCount})
+                      </span>
+                    )}
+                  </button>
+                </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <div className="relative">
@@ -924,7 +1051,7 @@ function CreateLayawayModal({
                   ) : (
                     filteredProducts.map((p) => {
                       const avail = p.stock?.[activeBranch] ?? 0;
-                      const inList = items.find((i) => i.product.id === p.id)?.quantity ?? 0;
+                      const inList = existingQtyByProductId.get(p.id) ?? 0;
                       const disabled = avail <= 0 || inList >= avail;
                       return (
                         <div
@@ -971,53 +1098,117 @@ function CreateLayawayModal({
                     </span>
                   </div>
 
+                  {appliedPromotion && (
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-2.5 py-1.5 text-[11px]">
+                      <div className="flex items-center gap-1.5 min-w-0 text-emerald-800 dark:text-emerald-300">
+                        <Gift className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-medium truncate">
+                          Paquete: {appliedPromotion.name}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAppliedPromotion(null)}
+                        className="text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 cursor-pointer shrink-0"
+                        aria-label="Quitar paquete"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
                   {items.length === 0 ? (
                     <p className="text-xs text-stone-500 dark:text-zinc-400 py-4 text-center">
                       Agrega prendas para calcular el total.
                     </p>
                   ) : (
-                    <div className="space-y-2 max-h-40 overflow-y-auto">
-                      {items.map((line) => (
-                        <div
-                          key={line.product.id}
-                          className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-stone-100 dark:border-zinc-800 last:border-b-0"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <p className="font-medium text-stone-900 dark:text-zinc-100 truncate">
-                              {line.product.name}
-                            </p>
-                            <p className="font-mono-tabular text-stone-500 dark:text-zinc-400">
-                              {formatCurrency(line.product.price)} c/u
-                            </p>
+                    <div className="space-y-2 max-h-44 overflow-y-auto">
+                      {items.map((line, idx) => {
+                        const lineKey = getDraftLineKey(line);
+                        const avail = line.product.stock?.[activeBranch] ?? 0;
+                        const totalProductQty =
+                          existingQtyByProductId.get(line.product.id) ?? line.quantity;
+                        const effectiveLineTotal = layawayPricing.lineTotals[idx] ?? 0;
+                        const regularLineTotal = Number(
+                          (line.product.price * line.quantity).toFixed(2)
+                        );
+                        const hasPackageAdjustment =
+                          !line.isPromo && Math.abs(effectiveLineTotal - regularLineTotal) > 0.009;
+
+                        return (
+                          <div
+                            key={lineKey}
+                            className={`flex items-center justify-between gap-2 text-xs py-1.5 border-b border-stone-100 dark:border-zinc-800 last:border-b-0 ${
+                              line.isPromo
+                                ? 'rounded bg-emerald-50/70 dark:bg-emerald-950/25 px-2'
+                                : ''
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <p className="font-medium text-stone-900 dark:text-zinc-100 truncate">
+                                  {line.product.name}
+                                </p>
+                                {line.isPromo && (
+                                  <span className="shrink-0 px-1.5 py-0.5 rounded bg-emerald-700 text-white text-[9.5px] font-semibold">
+                                    REGALO $0.00
+                                  </span>
+                                )}
+                              </div>
+                              <p className="font-mono-tabular text-stone-500 dark:text-zinc-400">
+                                {line.isPromo ? (
+                                  <>
+                                    <span className="line-through mr-1.5">
+                                      {formatCurrency(line.product.price)}
+                                    </span>
+                                    <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                      {formatCurrency(0)}
+                                    </span>
+                                  </>
+                                ) : hasPackageAdjustment ? (
+                                  <>
+                                    <span className="line-through mr-1.5">
+                                      {formatCurrency(regularLineTotal)}
+                                    </span>
+                                    <span className="font-semibold text-amber-700 dark:text-amber-400">
+                                      {formatCurrency(effectiveLineTotal)} (paquete)
+                                    </span>
+                                  </>
+                                ) : (
+                                  `${formatCurrency(line.product.price)} c/u`
+                                )}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => updateItemQty(lineKey, -1)}
+                                className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <span className="w-6 text-center font-mono-tabular font-semibold">
+                                {line.quantity}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={totalProductQty >= avail}
+                                onClick={() => updateItemQty(lineKey, 1)}
+                                className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => updateItemQty(lineKey, -line.quantity)}
+                                className="p-1 text-stone-400 hover:text-red-600 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => updateItemQty(line.product.id, -1)}
-                              className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center cursor-pointer"
-                            >
-                              <Minus className="w-3 h-3" />
-                            </button>
-                            <span className="w-6 text-center font-mono-tabular font-semibold">
-                              {line.quantity}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => updateItemQty(line.product.id, 1)}
-                              className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center cursor-pointer"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => updateItemQty(line.product.id, -line.quantity)}
-                              className="p-1 text-stone-400 hover:text-red-600 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1156,6 +1347,18 @@ function CreateLayawayModal({
             setShowQuickCustomerModal(false);
             setSelectedCustomerId(created.id);
           }}
+        />
+      )}
+
+      {showPromoModal && (
+        <PromotionSelectorModal
+          promotions={promotions}
+          products={products}
+          activeBranch={activeBranch}
+          branchName={branchName}
+          existingQtyByProductId={existingQtyByProductId}
+          onApply={handleApplyPromotionPackage}
+          onClose={() => setShowPromoModal(false)}
         />
       )}
     </>
@@ -1480,20 +1683,43 @@ function LayawayDetailModal({ layaway, onClose, onReprintPayment }: LayawayDetai
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100 dark:divide-zinc-800">
-                  {layaway.items.map((it, idx) => (
-                    <tr key={idx}>
-                      <td className="py-2 px-3">
-                        <div className="font-medium text-stone-900 dark:text-zinc-100">{it.name}</div>
-                        <div className="font-mono-tabular text-stone-500 dark:text-zinc-400">
-                          {it.sku} · Talla {it.size} · {it.color}
-                        </div>
-                      </td>
-                      <td className="py-2 px-3 text-center font-mono-tabular">{it.quantity}</td>
-                      <td className="py-2 px-3 text-right font-mono-tabular font-semibold">
-                        {formatCurrency(it.lineTotal)}
-                      </td>
-                    </tr>
-                  ))}
+                  {layaway.items.map((it, idx) => {
+                    const isPromoItem = Boolean(
+                      it.isPromo || (it.unitPrice === 0 && (it.originalPrice || 0) > 0)
+                    );
+                    return (
+                      <tr key={idx}>
+                        <td className="py-2 px-3">
+                          <div className="font-medium text-stone-900 dark:text-zinc-100 flex flex-wrap items-center gap-1.5">
+                            <span>{it.name}</span>
+                            {isPromoItem && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+                                PROMO / REGALO ($0.00)
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono-tabular text-stone-500 dark:text-zinc-400">
+                            {it.sku} · Talla {it.size} · {it.color}
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 text-center font-mono-tabular">{it.quantity}</td>
+                        <td className="py-2 px-3 text-right font-mono-tabular font-semibold">
+                          {isPromoItem && (it.originalPrice || 0) > 0 ? (
+                            <div>
+                              <div className="line-through text-[10px] text-stone-400 dark:text-zinc-500 font-normal">
+                                {formatCurrency((it.originalPrice || 0) * it.quantity)}
+                              </div>
+                              <div className="text-emerald-700 dark:text-emerald-400">
+                                {formatCurrency(it.lineTotal)}
+                              </div>
+                            </div>
+                          ) : (
+                            formatCurrency(it.lineTotal)
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

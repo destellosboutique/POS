@@ -6,9 +6,11 @@ import type {
   BrandingConfig,
   CashRegisterShift,
   Customer,
+  InventoryAudit,
   Layaway,
   LayawayPayment,
   Product,
+  Promotion,
   Sale,
   SaleReturn,
   UserProfile,
@@ -22,6 +24,7 @@ import type {
   IInventoryService,
   ILayawayService,
   ILogService,
+  IPromotionService,
   ISalesService,
   Unsubscribe,
 } from '../types';
@@ -32,12 +35,14 @@ type Topic =
   | 'categories'
   | 'users'
   | 'products'
+  | 'inventory_audits'
   | 'sales'
   | 'sale_returns'
   | 'cash_registers'
   | 'layaways'
   | 'layaway_payments'
   | 'customers'
+  | 'promotions'
   | 'audit_logs';
 
 const topicListeners = new Map<Topic, Set<() => void>>();
@@ -482,6 +487,41 @@ const inventoryService: IInventoryService = {
     emitTopic('branches');
     emitTopic('audit_logs');
   },
+
+  subscribeInventoryAudits({ branchId, limitCount = 100 }, onData, onError) {
+    const params = new URLSearchParams({ limit: String(limitCount) });
+    if (branchId) params.set('branchId', branchId);
+    return createPollingSubscription(
+      ['inventory_audits'],
+      async () => {
+        const list = await apiRequest<InventoryAudit[]>(
+          `/inventory-audits?${params.toString()}`
+        );
+        return list.sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+      },
+      onData,
+      onError
+    );
+  },
+
+  async getInventoryAuditById(auditId) {
+    return apiRequest<InventoryAudit | null>(
+      `/inventory-audits/${encodeURIComponent(auditId)}`
+    );
+  },
+
+  async createInventoryAudit(input, actor) {
+    const created = await apiRequest<InventoryAudit>('/inventory-audits', {
+      method: 'POST',
+      body: JSON.stringify({ ...input, actor }),
+    });
+    emitTopic('inventory_audits');
+    emitTopic('audit_logs');
+    if (input.appliedAdjustment) {
+      emitTopic('products');
+    }
+    return created;
+  },
 };
 
 const salesService: ISalesService = {
@@ -729,6 +769,62 @@ const customerService: ICustomerService = {
   },
 };
 
+const promotionService: IPromotionService = {
+  subscribePromotions(onData, onError) {
+    return createPollingSubscription(
+      ['promotions'],
+      () => apiRequest<Promotion[]>('/promotions'),
+      onData,
+      onError
+    );
+  },
+
+  async createPromotion(input, actor) {
+    const created = await apiRequest<Promotion>('/promotions', {
+      method: 'POST',
+      body: JSON.stringify({ ...input, actor }),
+    });
+    emitTopic('promotions');
+    emitTopic('audit_logs');
+    return created;
+  },
+
+  async updatePromotion(existingPromotion, input, actor) {
+    const updated = await apiRequest<Promotion>(
+      `/promotions/${encodeURIComponent(existingPromotion.id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ ...input, actor }),
+      }
+    );
+    emitTopic('promotions');
+    emitTopic('audit_logs');
+    return updated;
+  },
+
+  async togglePromotion(promotion, active, actor) {
+    const updated = await apiRequest<Promotion>(
+      `/promotions/${encodeURIComponent(promotion.id)}/toggle`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ active, actor }),
+      }
+    );
+    emitTopic('promotions');
+    emitTopic('audit_logs');
+    return updated;
+  },
+
+  async deletePromotion(promotion, actor) {
+    await apiRequest<void>(`/promotions/${encodeURIComponent(promotion.id)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ actor }),
+    });
+    emitTopic('promotions');
+    emitTopic('audit_logs');
+  },
+};
+
 export const restApiDataProvider: IDataProvider = {
   mode: 'api',
   authService,
@@ -736,5 +832,6 @@ export const restApiDataProvider: IDataProvider = {
   salesService,
   layawayService,
   customerService,
+  promotionService,
   logService,
 };

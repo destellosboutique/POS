@@ -15,6 +15,7 @@ export const inventoryService = dataProvider.inventoryService;
 export const salesService = dataProvider.salesService;
 export const layawayService = dataProvider.layawayService;
 export const customerService = dataProvider.customerService;
+export const promotionService = dataProvider.promotionService;
 export const logService = dataProvider.logService;
 
 export type {
@@ -35,8 +36,10 @@ export type {
   IInventoryService,
   ILayawayService,
   ILogService,
+  IPromotionService,
   ISalesService,
   ProductUpsertInput,
+  PromotionUpsertInput,
   RegisterLayawayPaymentInput,
   ServiceActor,
   Unsubscribe,

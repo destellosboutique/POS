@@ -256,20 +256,32 @@ export function ThermalTicketModal({
                 <div className="py-2 border-b border-dashed border-black">
                   {isMini58 ? (
                     <div className="space-y-2">
-                      {document.sale.items.map((item, idx) => (
-                        <div key={idx} className="border-b border-dotted border-black/40 pb-1 last:border-b-0 last:pb-0">
-                          <div className="font-bold">{item.name}</div>
-                          <div className="text-[9px]">
-                            {item.sku} · {item.size} · {item.color}
+                      {document.sale.items.map((item, idx) => {
+                        const isPromoItem = Boolean(
+                          item.isPromo || (item.unitPrice === 0 && (item.originalPrice || 0) > 0)
+                        );
+                        return (
+                          <div key={idx} className="border-b border-dotted border-black/40 pb-1 last:border-b-0 last:pb-0">
+                            <div className="font-bold">{item.name}</div>
+                            {isPromoItem && (
+                              <div className="text-[9px] font-bold uppercase tracking-wide">
+                                [PROMO / REGALO ($0.00)]
+                              </div>
+                            )}
+                            <div className="text-[9px]">
+                              {item.sku} · {item.size} · {item.color}
+                            </div>
+                            <div className="flex justify-between">
+                              <span>
+                                {isPromoItem
+                                  ? `${item.quantity} × PROMO ($0.00)`
+                                  : `${item.quantity} × ${formatCurrency(item.unitPrice)}`}
+                              </span>
+                              <span className="font-bold">{formatCurrency(item.lineTotal)}</span>
+                            </div>
                           </div>
-                          <div className="flex justify-between">
-                            <span>
-                              {item.quantity} × {formatCurrency(item.unitPrice)}
-                            </span>
-                            <span className="font-bold">{formatCurrency(item.lineTotal)}</span>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <table className="w-full text-left border-collapse">
@@ -281,23 +293,36 @@ export function ThermalTicketModal({
                         </tr>
                       </thead>
                       <tbody>
-                        {document.sale.items.map((item, idx) => (
-                          <tr key={idx} className="border-b border-dotted border-black/30 last:border-b-0">
-                            <td className="py-1 pr-1.5 align-top">
-                              <div className="font-bold">{item.name}</div>
-                              <div className="text-[9.5px]">
-                                {item.sku} · {item.size} · {item.color}
-                              </div>
-                              <div className="text-[9.5px]">
-                                P.U. {formatCurrency(item.unitPrice)}
-                              </div>
-                            </td>
-                            <td className="py-1 text-center align-top">{item.quantity}</td>
-                            <td className="py-1 text-right font-bold align-top whitespace-nowrap">
-                              {formatCurrency(item.lineTotal)}
-                            </td>
-                          </tr>
-                        ))}
+                        {document.sale.items.map((item, idx) => {
+                          const isPromoItem = Boolean(
+                            item.isPromo || (item.unitPrice === 0 && (item.originalPrice || 0) > 0)
+                          );
+                          return (
+                            <tr key={idx} className="border-b border-dotted border-black/30 last:border-b-0">
+                              <td className="py-1 pr-1.5 align-top">
+                                <div className="font-bold">{item.name}</div>
+                                {isPromoItem && (
+                                  <div className="text-[9.5px] font-bold uppercase tracking-wide">
+                                    PROMO / REGALO ($0.00)
+                                    {(item.originalPrice || 0) > 0
+                                      ? ` · Ref. ${formatCurrency(item.originalPrice || 0)}`
+                                      : ''}
+                                  </div>
+                                )}
+                                <div className="text-[9.5px]">
+                                  {item.sku} · {item.size} · {item.color}
+                                </div>
+                                <div className="text-[9.5px]">
+                                  P.U. {formatCurrency(item.unitPrice)}
+                                </div>
+                              </td>
+                              <td className="py-1 text-center align-top">{item.quantity}</td>
+                              <td className="py-1 text-right font-bold align-top whitespace-nowrap">
+                                {formatCurrency(item.lineTotal)}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   )}
@@ -598,14 +623,32 @@ export function ThermalTicketModal({
                 {document.layaway?.items && document.layaway.items.length > 0 && (
                   <div className="py-2 border-b border-dashed border-black space-y-1">
                     <p className="font-bold uppercase text-[10px]">Prendas apartadas:</p>
-                    {document.layaway.items.map((it, idx) => (
-                      <div key={idx} className="flex justify-between gap-1 text-[10px]">
-                        <span className="truncate">
-                          {it.quantity}× {it.name} ({it.size})
-                        </span>
-                        <span className="shrink-0">{formatCurrency(it.lineTotal)}</span>
-                      </div>
-                    ))}
+                    {document.layaway.items.map((it, idx) => {
+                      const isPromoItem = Boolean(
+                        it.isPromo || (it.unitPrice === 0 && (it.originalPrice || 0) > 0)
+                      );
+                      return (
+                        <div key={idx} className="space-y-0.5 text-[10px]">
+                          <div className="flex justify-between gap-1">
+                            <span className="truncate">
+                              {it.quantity}× {it.name} ({it.size})
+                            </span>
+                            <span className="shrink-0 font-bold">
+                              {formatCurrency(it.lineTotal)}
+                            </span>
+                          </div>
+                          {isPromoItem && (
+                            <div className="text-[9px] font-bold uppercase tracking-wide pl-2">
+                              [PROMO / REGALO ($0.00)
+                              {(it.originalPrice || 0) > 0
+                                ? ` · Ref. ${formatCurrency(it.originalPrice || 0)}`
+                                : ''}
+                              ]
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 
