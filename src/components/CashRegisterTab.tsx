@@ -5,12 +5,18 @@ import {
   Banknote,
   Calculator,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  Coins,
   CreditCard,
   Eye,
   History,
   Lock,
+  Minus,
+  Plus,
   Printer,
+  RotateCcw,
   X,
 } from 'lucide-react';
 import { layawayService, salesService } from '../services/dataProvider';
@@ -48,6 +54,40 @@ function round2(val: number): number {
   return Number((Number.isFinite(val) ? val : 0).toFixed(2));
 }
 
+interface CashDenomination {
+  key: string;
+  label: string;
+  shortLabel: string;
+  value: number;
+  kind: 'bill' | 'coin';
+}
+
+const MXN_DENOMINATIONS: CashDenomination[] = [
+  { key: 'bill_1000', label: 'Billete $1,000', shortLabel: '$1,000', value: 1000, kind: 'bill' },
+  { key: 'bill_500', label: 'Billete $500', shortLabel: '$500', value: 500, kind: 'bill' },
+  { key: 'bill_200', label: 'Billete $200', shortLabel: '$200', value: 200, kind: 'bill' },
+  { key: 'bill_100', label: 'Billete $100', shortLabel: '$100', value: 100, kind: 'bill' },
+  { key: 'bill_50', label: 'Billete $50', shortLabel: '$50', value: 50, kind: 'bill' },
+  { key: 'bill_20', label: 'Billete $20', shortLabel: '$20', value: 20, kind: 'bill' },
+  { key: 'coin_20', label: 'Moneda $20', shortLabel: '$20', value: 20, kind: 'coin' },
+  { key: 'coin_10', label: 'Moneda $10', shortLabel: '$10', value: 10, kind: 'coin' },
+  { key: 'coin_5', label: 'Moneda $5', shortLabel: '$5', value: 5, kind: 'coin' },
+  { key: 'coin_2', label: 'Moneda $2', shortLabel: '$2', value: 2, kind: 'coin' },
+  { key: 'coin_1', label: 'Moneda $1', shortLabel: '$1', value: 1, kind: 'coin' },
+  { key: 'coin_050', label: 'Moneda $0.50', shortLabel: '$0.50', value: 0.5, kind: 'coin' },
+];
+
+const BILL_DENOMINATIONS = MXN_DENOMINATIONS.filter((d) => d.kind === 'bill');
+const COIN_DENOMINATIONS = MXN_DENOMINATIONS.filter((d) => d.kind === 'coin');
+
+function createEmptyDenominationCounts(): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const d of MXN_DENOMINATIONS) {
+    counts[d.key] = 0;
+  }
+  return counts;
+}
+
 export function CashRegisterTab({
   activeBranch,
   sales,
@@ -66,6 +106,10 @@ export function CashRegisterTab({
   const [countedCashInput, setCountedCashInput] = useState('');
   const [observations, setObservations] = useState('');
   const [closingSubmitting, setClosingSubmitting] = useState(false);
+  const [showDenominationCounter, setShowDenominationCounter] = useState(true);
+  const [denominationCounts, setDenominationCounts] = useState<Record<string, number>>(
+    createEmptyDenominationCounts
+  );
 
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
@@ -150,6 +194,7 @@ export function CashRegisterTab({
   // Reset form inputs when switching branch
   useEffect(() => {
     setCountedCashInput('');
+    setDenominationCounts(createEmptyDenominationCounts());
     setObservations('');
     setFeedback(null);
     setInspectedShift(null);
@@ -292,6 +337,57 @@ export function CashRegisterTab({
     };
   }, [openShift, sales, layawayPayments, saleReturns, activeBranch]);
 
+  const denominationTotals = useMemo(() => {
+    const billsTotal = round2(
+      BILL_DENOMINATIONS.reduce(
+        (sum, d) => sum + (denominationCounts[d.key] || 0) * d.value,
+        0
+      )
+    );
+    const coinsTotal = round2(
+      COIN_DENOMINATIONS.reduce(
+        (sum, d) => sum + (denominationCounts[d.key] || 0) * d.value,
+        0
+      )
+    );
+    const grandTotal = round2(billsTotal + coinsTotal);
+    const totalUnits = MXN_DENOMINATIONS.reduce(
+      (sum, d) => sum + (denominationCounts[d.key] || 0),
+      0
+    );
+    return { billsTotal, coinsTotal, grandTotal, totalUnits };
+  }, [denominationCounts]);
+
+  const updateDenominationCount = (key: string, nextRaw: number) => {
+    const cleanQty = Math.max(0, Math.floor(Number.isFinite(nextRaw) ? nextRaw : 0));
+    setDenominationCounts((prev) => {
+      const next = { ...prev, [key]: cleanQty };
+      const nextTotal = round2(
+        MXN_DENOMINATIONS.reduce((sum, d) => sum + (next[d.key] || 0) * d.value, 0)
+      );
+      setCountedCashInput(nextTotal.toFixed(2));
+      return next;
+    });
+  };
+
+  const handleClearDenominationCounter = () => {
+    setDenominationCounts(createEmptyDenominationCounts());
+    setCountedCashInput('');
+  };
+
+  const handleAppendDenominationSummary = () => {
+    const parts = MXN_DENOMINATIONS.filter((d) => (denominationCounts[d.key] || 0) > 0).map(
+      (d) => `${denominationCounts[d.key]}x${d.shortLabel}`
+    );
+    if (parts.length === 0) return;
+    const summaryText = `Arqueo: ${parts.join(', ')} = ${formatCurrency(denominationTotals.grandTotal)}`;
+    setObservations((prev) => {
+      const trimmed = prev.trim();
+      const combined = trimmed ? `${trimmed} | ${summaryText}` : summaryText;
+      return truncateStr(combined, FIELD_LIMITS.OBSERVATIONS_MAX);
+    });
+  };
+
   if (!profile) return null;
 
   const branchName = getBranchName(activeBranch);
@@ -351,6 +447,7 @@ export function CashRegisterTab({
       );
 
       setCountedCashInput('');
+      setDenominationCounts(createEmptyDenominationCounts());
       setObservations('');
       setPrintingShift(completedReport);
       setFeedback({
@@ -699,6 +796,188 @@ export function CashRegisterTab({
                   </span>
                 </div>
 
+                {/* Collapsible MXN Bills & Coins Counter */}
+                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowDenominationCounter((prev) => !prev)}
+                    aria-expanded={showDenominationCounter}
+                    className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-stone-100/80 dark:hover:bg-zinc-900/60 transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2 text-xs font-semibold text-stone-800 dark:text-zinc-200">
+                      <Coins className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
+                      <span>Usar contador de billetes y monedas</span>
+                    </span>
+                    <span className="inline-flex items-center gap-2">
+                      <span className="font-mono-tabular text-xs font-semibold text-stone-700 dark:text-zinc-300">
+                        {formatCurrency(denominationTotals.grandTotal)}
+                      </span>
+                      {showDenominationCounter ? (
+                        <ChevronUp className="w-4 h-4 text-stone-400" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 text-stone-400" />
+                      )}
+                    </span>
+                  </button>
+
+                  {showDenominationCounter && (
+                    <div className="px-3.5 pb-3.5 pt-2 border-t border-stone-200 dark:border-zinc-800 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-stone-500 dark:text-zinc-400">
+                          Arqueo rápido MXN (actualiza el efectivo contado)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleClearDenominationCounter}
+                          disabled={denominationTotals.totalUnits === 0 && !countedCashInput}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900 dark:text-zinc-400 dark:hover:text-zinc-100 disabled:opacity-40 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Limpiar conteo</span>
+                        </button>
+                      </div>
+
+                      {/* Billetes */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-stone-600 dark:text-zinc-400">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Banknote className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                            <span>Billetes</span>
+                          </span>
+                          <span className="font-mono-tabular text-stone-700 dark:text-zinc-300">
+                            {formatCurrency(denominationTotals.billsTotal)}
+                          </span>
+                        </div>
+                        <div className="divide-y divide-stone-200/70 dark:divide-zinc-800/80 rounded-lg border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+                          {BILL_DENOMINATIONS.map((denom) => {
+                            const qty = denominationCounts[denom.key] || 0;
+                            const rowSubtotal = round2(qty * denom.value);
+                            return (
+                              <div
+                                key={denom.key}
+                                className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs"
+                              >
+                                <span className="font-medium text-stone-800 dark:text-zinc-200 min-w-[96px]">
+                                  {denom.label}
+                                </span>
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => updateDenominationCount(denom.key, qty - 1)}
+                                    disabled={qty <= 0}
+                                    aria-label={`Restar ${denom.label}`}
+                                    className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-600 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
+                                  >
+                                    <Minus className="w-3 h-3" />
+                                  </button>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step={1}
+                                    inputMode="numeric"
+                                    aria-label={`Cantidad de ${denom.label}`}
+                                    value={qty}
+                                    onChange={(e) =>
+                                      updateDenominationCount(denom.key, Number(e.target.value))
+                                    }
+                                    className="w-12 rounded border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 px-1.5 py-0.5 text-center font-mono-tabular text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-amber-600/50"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => updateDenominationCount(denom.key, qty + 1)}
+                                    aria-label={`Sumar ${denom.label}`}
+                                    className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-600 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                  </button>
+                                </div>
+                                <span
+                                  className={`font-mono-tabular text-right min-w-[78px] ${
+                                    rowSubtotal > 0
+                                      ? 'font-semibold text-stone-900 dark:text-zinc-100'
+                                      : 'text-stone-400 dark:text-zinc-500'
+                                  }`}
+                                >
+                                  {formatCurrency(rowSubtotal)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Monedas */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-stone-600 dark:text-zinc-400">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Coins className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+                            <span>Monedas</span>
+                          </span>
+                          <span className="font-mono-tabular text-stone-700 dark:text-zinc-300">
+                            {formatCurrency(denominationTotals.coinsTotal)}
+                          </span>
+                        </div>
+                        <div className="divide-y divide-stone-200/70 dark:divide-zinc-800/80 rounded-lg border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+                          {COIN_DENOMINATIONS.map((denom) => {
+                            const qty = denominationCounts[denom.key] || 0;
+                            const rowSubtotal = round2(qty * denom.value);
+                            return (
+                              <div
+                                key={denom.key}
+                                className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs"
+                              >
+                                <span className="font-medium text-stone-800 dark:text-zinc-200 min-w-[96px]">
+                                  {denom.label}
+                                </span>
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => updateDenominationCount(denom.key, qty - 1)}
+                                    disabled={qty <= 0}
+                                    aria-label={`Restar ${denom.label}`}
+                                    className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-600 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
+                                  >
+                                    <Minus className="w-3 h-3" />
+                                  </button>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step={1}
+                                    inputMode="numeric"
+                                    aria-label={`Cantidad de ${denom.label}`}
+                                    value={qty}
+                                    onChange={(e) =>
+                                      updateDenominationCount(denom.key, Number(e.target.value))
+                                    }
+                                    className="w-12 rounded border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 px-1.5 py-0.5 text-center font-mono-tabular text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-amber-600/50"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => updateDenominationCount(denom.key, qty + 1)}
+                                    aria-label={`Sumar ${denom.label}`}
+                                    className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-600 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                  </button>
+                                </div>
+                                <span
+                                  className={`font-mono-tabular text-right min-w-[78px] ${
+                                    rowSubtotal > 0
+                                      ? 'font-semibold text-stone-900 dark:text-zinc-100'
+                                      : 'text-stone-400 dark:text-zinc-500'
+                                  }`}
+                                >
+                                  {formatCurrency(rowSubtotal)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <label
@@ -746,12 +1025,23 @@ export function CashRegisterTab({
                 )}
 
                 <div>
-                  <label
-                    htmlFor="closure-observations"
-                    className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
-                  >
-                    Observaciones de cierre (opcional)
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label
+                      htmlFor="closure-observations"
+                      className="block text-xs font-medium text-stone-700 dark:text-zinc-300"
+                    >
+                      Observaciones de cierre (opcional)
+                    </label>
+                    {denominationTotals.totalUnits > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleAppendDenominationSummary}
+                        className="text-[11px] font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer whitespace-nowrap"
+                      >
+                        Añadir desglose a observaciones
+                      </button>
+                    )}
+                  </div>
                   <textarea
                     id="closure-observations"
                     rows={2}
