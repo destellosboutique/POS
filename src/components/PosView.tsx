@@ -291,6 +291,9 @@ export function PosView({
   const filteredSales = useMemo(() => {
     const q = historyFolioSearch.trim().toLowerCase();
     return recentSales.filter((sale) => {
+      if (!isAdmin && sale.branchId !== activeBranch) {
+        return false;
+      }
       if (isAdmin && operatingScope !== 'general' && sale.branchId !== operatingScope) {
         return false;
       }
@@ -305,12 +308,17 @@ export function PosView({
       }
       return true;
     });
-  }, [recentSales, historyFolioSearch, historyDateFilter, isAdmin, operatingScope]);
+  }, [recentSales, historyFolioSearch, historyDateFilter, isAdmin, operatingScope, activeBranch]);
+
+  const posCatalogProducts = useMemo(() => {
+    if (isAdmin) return products;
+    return products.filter((p) => (p.stock?.[activeBranch] ?? 0) > 0);
+  }, [products, isAdmin, activeBranch]);
 
   const filteredProducts = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     if (!q) return [];
-    return products.filter(
+    return posCatalogProducts.filter(
       (p) =>
         p.name.toLowerCase().includes(q) ||
         p.sku.toLowerCase().includes(q) ||
@@ -323,7 +331,7 @@ export function PosView({
         p.color.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q)
     );
-  }, [products, searchTerm]);
+  }, [posCatalogProducts, searchTerm]);
 
   const subtotal = useMemo(
     () =>
@@ -1488,22 +1496,44 @@ export function PosView({
             >
               Sucursal:
             </label>
-            <select
-              id="pos-branch-select"
-              value={activeBranch}
-              disabled={!isAdmin}
-              onChange={(e) => setSelectedBranch(e.target.value as BranchId)}
-              className="rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 disabled:opacity-65 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
-            >
-              {branchIds.map((bId) => (
-                <option key={bId} value={bId}>
-                  {branches[bId]?.name || bId}
-                </option>
-              ))}
-              {!branchIds.includes(activeBranch) && (
-                <option value={activeBranch}>{getBranchName(activeBranch)}</option>
-              )}
-            </select>
+            <div className="relative flex items-center">
+              <select
+                id="pos-branch-select"
+                value={activeBranch}
+                disabled={!isAdmin}
+                title={
+                  isAdmin
+                    ? 'Seleccionar sucursal de operación'
+                    : 'Sucursal fija asignada a tu perfil'
+                }
+                onChange={(e) => setSelectedBranch(e.target.value as BranchId)}
+                className="rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 disabled:opacity-75 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+              >
+                {isAdmin ? (
+                  <>
+                    {branchIds.map((bId) => (
+                      <option key={bId} value={bId}>
+                        {branches[bId]?.name || bId}
+                      </option>
+                    ))}
+                    {!branchIds.includes(activeBranch) && (
+                      <option value={activeBranch}>{getBranchName(activeBranch)}</option>
+                    )}
+                  </>
+                ) : (
+                  <option value={activeBranch}>{getBranchName(activeBranch)}</option>
+                )}
+              </select>
+            </div>
+            {!isAdmin && (
+              <span
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 text-[11px] font-medium text-stone-600 dark:text-zinc-400"
+                title="Solo puedes operar en tu sucursal asignada"
+              >
+                <Lock className="w-3 h-3" />
+                <span>Sucursal fija</span>
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-stone-100 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800">
@@ -2639,18 +2669,22 @@ export function PosView({
                     />
                   ))}
                 </div>
-              ) : products.length === 0 ? (
+              ) : posCatalogProducts.length === 0 ? (
                 <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-6 py-14 text-center">
                   <div className="mx-auto w-12 h-12 rounded-xl bg-stone-100 dark:bg-zinc-800 flex items-center justify-center text-stone-500 dark:text-zinc-400 mb-4">
                     <ShoppingBag className="w-6 h-6" />
                   </div>
                   <h2 className="text-base font-semibold text-stone-900 dark:text-zinc-100">
-                    No hay productos disponibles para vender
+                    {isAdmin
+                      ? 'No hay productos disponibles para vender'
+                      : `No hay productos con stock en ${getBranchName(activeBranch)}`}
                   </h2>
                   <p className="mt-2 text-sm text-stone-500 dark:text-zinc-400 max-w-md mx-auto">
-                    Primero registra productos en el módulo de Inventario Multisucursal para habilitar las ventas en caja.
+                    {isAdmin
+                      ? 'Primero registra productos en el módulo de Inventario Multisucursal para habilitar las ventas en caja.'
+                      : 'Actualmente no hay existencias disponibles en tu sucursal local para vender en caja.'}
                   </p>
-                  {onGoToInventory && (
+                  {isAdmin && onGoToInventory && (
                     <button
                       type="button"
                       onClick={onGoToInventory}
@@ -2669,7 +2703,7 @@ export function PosView({
                     Escanea o busca un artículo para agregarlo a la venta
                   </h2>
                   <p className="mt-1.5 text-xs text-stone-500 dark:text-zinc-400 max-w-md mx-auto">
-                    Usa el lector de código de barras arriba o escribe el nombre, código de modelo, SKU, talla o color en el buscador ({products.length.toLocaleString('es-MX')} productos disponibles en catálogo).
+                    Usa el lector de código de barras arriba o escribe el nombre, código de modelo, SKU, talla o color en el buscador ({posCatalogProducts.length.toLocaleString('es-MX')} {isAdmin ? 'productos disponibles en catálogo' : `productos con stock en ${getBranchName(activeBranch)}`}).
                   </p>
                 </div>
               ) : filteredProducts.length === 0 ? (

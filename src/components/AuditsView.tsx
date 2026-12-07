@@ -15,6 +15,7 @@ import {
   RotateCcw,
   Save,
   Search,
+  ShieldAlert,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -198,7 +199,11 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
   }, [availableBrands, brandFilter]);
 
   useEffect(() => {
-    if (!profile) return;
+    if (!profile || !isAdmin) {
+      setAudits([]);
+      setLoadingAudits(false);
+      return;
+    }
     setLoadingAudits(true);
     const unsub = inventoryService.subscribeInventoryAudits(
       isAdmin ? { limitCount: 100 } : { branchId: profile.sucursalAsignada, limitCount: 100 },
@@ -525,6 +530,22 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
   };
 
   if (!profile) return null;
+
+  if (!isAdmin) {
+    return (
+      <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-white dark:bg-zinc-900 p-8 text-center max-w-lg mx-auto my-8 space-y-3">
+        <div className="mx-auto w-12 h-12 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900/60 flex items-center justify-center text-red-600 dark:text-red-400">
+          <ShieldAlert className="w-6 h-6" />
+        </div>
+        <h2 className="text-lg font-semibold text-stone-900 dark:text-zinc-100">
+          Acceso denegado
+        </h2>
+        <p className="text-sm text-stone-600 dark:text-zinc-400">
+          El módulo de Auditorías de Inventario es exclusivo para administradores.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

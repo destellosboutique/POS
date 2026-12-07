@@ -95,6 +95,7 @@ export function CashRegisterTab({
   onGoToRegister,
 }: CashRegisterTabProps) {
   const { profile, getBranchName } = useAuth();
+  const isAdmin = profile?.rol === 'admin';
 
   const [shifts, setShifts] = useState<CashRegisterShift[]>([]);
   const [loadingShifts, setLoadingShifts] = useState(true);
@@ -206,8 +207,8 @@ export function CashRegisterTab({
   );
 
   const closedShifts = useMemo(
-    () => shifts.filter((s) => s.status === 'closed'),
-    [shifts]
+    () => (isAdmin ? shifts.filter((s) => s.status === 'closed') : []),
+    [shifts, isAdmin]
   );
 
   const shiftSummary = useMemo(() => {
@@ -525,7 +526,8 @@ export function CashRegisterTab({
                   Sin turno abierto actualmente — {branchName}
                 </h2>
                 <p className="text-xs sm:text-sm text-stone-500 dark:text-zinc-400 mt-1 max-w-xl">
-                  Para comenzar a cobrar ventas, devoluciones o apartados en esta sucursal, abre la caja registrando tu fondo inicial desde la pestaña <span className="font-medium text-stone-700 dark:text-zinc-300">Caja / Cobro</span>. Aquí debajo puedes consultar y auditar todos los cortes anteriores.
+                  Para comenzar a cobrar ventas, devoluciones o apartados en esta sucursal, abre la caja registrando tu fondo inicial desde la pestaña <span className="font-medium text-stone-700 dark:text-zinc-300">Caja / Cobro</span>.
+                  {isAdmin && ' Aquí debajo puedes consultar y auditar todos los cortes anteriores.'}
                 </p>
               </div>
             </div>
@@ -1060,105 +1062,107 @@ export function CashRegisterTab({
           </div>
         )}
 
-        {/* Historical Closures Table */}
-        <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
-          <div className="px-5 py-4 border-b border-stone-200 dark:border-zinc-800 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <History className="w-4 h-4 text-stone-500 dark:text-zinc-400" />
-              <h3 className="text-sm font-semibold text-stone-900 dark:text-zinc-100">
-                Historial de Cortes de Caja — {branchName}
-              </h3>
+        {/* Historical Closures Table (Admin Only) */}
+        {isAdmin && (
+          <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
+            <div className="px-5 py-4 border-b border-stone-200 dark:border-zinc-800 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-stone-500 dark:text-zinc-400" />
+                <h3 className="text-sm font-semibold text-stone-900 dark:text-zinc-100">
+                  Historial de Cortes de Caja — {branchName}
+                </h3>
+              </div>
+              <span className="text-xs font-mono-tabular text-stone-500 dark:text-zinc-400">
+                {closedShifts.length} corte(s)
+              </span>
             </div>
-            <span className="text-xs font-mono-tabular text-stone-500 dark:text-zinc-400">
-              {closedShifts.length} corte(s)
-            </span>
-          </div>
 
-          {closedShifts.length === 0 ? (
-            <div className="px-6 py-12 text-center text-sm text-stone-500 dark:text-zinc-400">
-              Aún no se han registrado cierres de caja en {branchName}.
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-sm">
-                <thead>
-                  <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-xs font-medium text-stone-500 dark:text-zinc-400">
-                    <th className="py-3 px-4 whitespace-nowrap">Folio</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Cierre</th>
-                    <th className="py-3 px-4">Responsable</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Esperado Efec.</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Contado Físico</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Resultado</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Ingresos Turno</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Comprobante</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80">
-                  {closedShifts.map((shift) => {
-                    const diffVal = Number(shift.difference) || 0;
-                    return (
-                      <tr
-                        key={shift.id}
-                        className="hover:bg-stone-50/80 dark:hover:bg-zinc-800/40 transition-colors"
-                      >
-                        <td className="py-3 px-4 font-mono-tabular text-xs font-semibold text-stone-900 dark:text-zinc-100 whitespace-nowrap">
-                          {shift.folio}
-                        </td>
-                        <td className="py-3 px-4 font-mono-tabular text-xs text-stone-600 dark:text-zinc-400 whitespace-nowrap">
-                          {formatDateTime(shift.closedAt || shift.openedAt)}
-                        </td>
-                        <td className="py-3 px-4 text-stone-700 dark:text-zinc-300">
-                          <div>{shift.closedByName || shift.openedByName}</div>
-                          <div className="text-[11px] text-stone-500 dark:text-zinc-400">
-                            {shift.directSalesCount || 0} venta(s) ·{' '}
-                            {shift.layawayPaymentsCount || 0} abono(s)
-                            {(shift.returnsCount || 0) > 0 ? ` · ${shift.returnsCount} dev.` : ''}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono-tabular text-stone-800 dark:text-zinc-200 whitespace-nowrap">
-                          {formatCurrency(shift.expectedCashTotal || 0)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono-tabular font-medium text-stone-900 dark:text-zinc-100 whitespace-nowrap">
-                          {formatCurrency(shift.countedCash || 0)}
-                        </td>
-                        <td className="py-3 px-4 text-xs whitespace-nowrap font-mono-tabular">
-                          {renderDiffStatus(diffVal)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100 whitespace-nowrap">
-                          {formatCurrency(shift.grandTotalIncome || 0)}
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setInspectedShift(shift)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-stone-200 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>Ver desglose</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPrintingShift(shift)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-stone-200 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
-                            >
-                              <Printer className="w-3.5 h-3.5" />
-                              <span>Imprimir</span>
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
+            {closedShifts.length === 0 ? (
+              <div className="px-6 py-12 text-center text-sm text-stone-500 dark:text-zinc-400">
+                Aún no se han registrado cierres de caja en {branchName}.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-xs font-medium text-stone-500 dark:text-zinc-400">
+                      <th className="py-3 px-4 whitespace-nowrap">Folio</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Cierre</th>
+                      <th className="py-3 px-4">Responsable</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Esperado Efec.</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Contado Físico</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Resultado</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Ingresos Turno</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Comprobante</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80">
+                    {closedShifts.map((shift) => {
+                      const diffVal = Number(shift.difference) || 0;
+                      return (
+                        <tr
+                          key={shift.id}
+                          className="hover:bg-stone-50/80 dark:hover:bg-zinc-800/40 transition-colors"
+                        >
+                          <td className="py-3 px-4 font-mono-tabular text-xs font-semibold text-stone-900 dark:text-zinc-100 whitespace-nowrap">
+                            {shift.folio}
+                          </td>
+                          <td className="py-3 px-4 font-mono-tabular text-xs text-stone-600 dark:text-zinc-400 whitespace-nowrap">
+                            {formatDateTime(shift.closedAt || shift.openedAt)}
+                          </td>
+                          <td className="py-3 px-4 text-stone-700 dark:text-zinc-300">
+                            <div>{shift.closedByName || shift.openedByName}</div>
+                            <div className="text-[11px] text-stone-500 dark:text-zinc-400">
+                              {shift.directSalesCount || 0} venta(s) ·{' '}
+                              {shift.layawayPaymentsCount || 0} abono(s)
+                              {(shift.returnsCount || 0) > 0 ? ` · ${shift.returnsCount} dev.` : ''}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular text-stone-800 dark:text-zinc-200 whitespace-nowrap">
+                            {formatCurrency(shift.expectedCashTotal || 0)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular font-medium text-stone-900 dark:text-zinc-100 whitespace-nowrap">
+                            {formatCurrency(shift.countedCash || 0)}
+                          </td>
+                          <td className="py-3 px-4 text-xs whitespace-nowrap font-mono-tabular">
+                            {renderDiffStatus(diffVal)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100 whitespace-nowrap">
+                            {formatCurrency(shift.grandTotalIncome || 0)}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setInspectedShift(shift)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-stone-200 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Ver desglose</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPrintingShift(shift)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-stone-200 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                                <span>Imprimir</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Historical Closure Breakdown Inspection Modal */}
-      {inspectedShift && (
+      {/* Historical Closure Breakdown Inspection Modal (Admin Only) */}
+      {isAdmin && inspectedShift && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 no-print"
           role="dialog"

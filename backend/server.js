@@ -551,6 +551,46 @@ function resolveActor(req, bodyActor) {
   };
 }
 
+async function getAuthenticatedUserRecord(req, executor = pool) {
+  const uid = req.authUser?.uid;
+  if (!uid) {
+    throw new HttpError(401, 'Sesión no autenticada.');
+  }
+  const [rows] = await executor.query(
+    'SELECT id, usuario, nombre_completo, rol, sucursal_asignada, activo FROM users WHERE id = ? LIMIT 1',
+    [uid]
+  );
+  if (rows.length === 0) {
+    throw new HttpError(401, 'Usuario no encontrado o sesión inválida.');
+  }
+  const userRow = rows[0];
+  if (!userRow.activo) {
+    throw new HttpError(403, 'Tu cuenta se encuentra suspendida. Contacta a un administrador.');
+  }
+  return userRow;
+}
+
+function assertAdminUserRecord(
+  userRow,
+  message = 'Acceso denegado. Esta operación es exclusiva para administradores.'
+) {
+  if (!userRow || userRow.rol !== 'admin') {
+    throw new HttpError(403, message);
+  }
+}
+
+function resolveAuthenticatedActor(userRow, fallbackActor) {
+  if (userRow) {
+    return {
+      id: userRow.id,
+      nombreCompleto: userRow.nombre_completo || fallbackActor?.nombreCompleto || userRow.usuario,
+      usuario: userRow.usuario || fallbackActor?.usuario || '',
+      sucursalAsignada: userRow.sucursal_asignada || 'branch_1',
+    };
+  }
+  return fallbackActor;
+}
+
 async function loadProductsWithStock(executor, whereClause = '', params = []) {
   const [prodRows] = await executor.query(
     `SELECT * FROM products ${whereClause} ORDER BY updated_at DESC, created_at DESC`,
@@ -1837,6 +1877,12 @@ app.get(
   '/api/inventory-audits',
   requireAuth,
   asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
+    assertAdminUserRecord(
+      authUserRecord,
+      'Acceso denegado. El módulo de auditorías es exclusivo para administradores.'
+    );
+
     const branchId = req.query.branchId ? String(req.query.branchId) : null;
     const limitCount = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
 
@@ -1877,6 +1923,12 @@ app.get(
   '/api/inventory-audits/:id',
   requireAuth,
   asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
+    assertAdminUserRecord(
+      authUserRecord,
+      'Acceso denegado. El módulo de auditorías es exclusivo para administradores.'
+    );
+
     const [auditRows] = await pool.query(
       'SELECT * FROM inventory_audits WHERE id = ? LIMIT 1',
       [req.params.id]
@@ -1896,6 +1948,12 @@ app.post(
   '/api/inventory-audits',
   requireAuth,
   asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
+    assertAdminUserRecord(
+      authUserRecord,
+      'Acceso denegado. El módulo de auditorías es exclusivo para administradores.'
+    );
+
     const {
       branchId,
       branchName = '',
@@ -1905,7 +1963,7 @@ app.post(
       notes = '',
       items = [],
     } = req.body || {};
-    const actor = resolveActor(req, req.body?.actor);
+    const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
 
     if (!branchId) {
       throw new HttpError(400, 'La sucursal es obligatoria para registrar la auditoría.');
@@ -2376,6 +2434,7 @@ app.post(
   '/api/sales',
   requireAuth,
   asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
     const {
       branchId,
       branchName,
@@ -2395,10 +2454,17 @@ app.post(
       transferReference = '',
       customer = null,
     } = req.body || {};
-    const actor = resolveActor(req, req.body?.actor);
+    const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
 
     if (!branchId || !Array.isArray(items) || items.length === 0) {
       throw new HttpError(400, 'La venta requiere sucursal y al menos un producto.');
+    }
+
+    if (authUserRecord.rol !== 'admin' && branchId !== authUserRecord.sucursal_asignada) {
+      throw new HttpError(
+        403,
+        'Acceso denegado. Solo puedes registrar ventas en tu sucursal asignada.'
+      );
     }
 
     if (!['Efectivo', 'Tarjeta', 'Transferencia', 'Mixto'].includes(paymentMethod)) {
@@ -2648,9 +2714,10 @@ app.post(
   '/api/sales/:id/cancel',
   requireAuth,
   asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
     const saleId = req.params.id;
     const reason = truncateStr(req.body?.reason || 'Cancelación operativa', 300);
-    const actor = resolveActor(req, req.body?.actor);
+    const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
 
     await withTransaction(async (conn) => {
       const [saleRows] = await conn.query('SELECT * FROM sales WHERE id = ? FOR UPDATE', [
@@ -2658,6 +2725,12 @@ app.post(
       ]);
       if (saleRows.length === 0) throw new HttpError(404, 'La venta ya no existe.');
       const sale = saleRows[0];
+      if (authUserRecord.rol !== 'admin' && sale.branch_id !== authUserRecord.sucursal_asignada) {
+        throw new HttpError(
+          403,
+          'Acceso denegado. Solo puedes cancelar ventas de tu sucursal asignada.'
+        );
+      }
       if (sale.status === 'cancelada') {
         throw new HttpError(409, 'Esta venta ya fue cancelada previamente.');
       }
@@ -2771,10 +2844,11 @@ app.post(
   '/api/sales/:id/returns',
   requireAuth,
   asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
     const saleId = req.params.id;
     const { refundMethod = 'Efectivo', reason = '', items = [] } = req.body || {};
     const rawRequestedRefund = req.body?.totalRefund ?? req.body?.total_refund;
-    const actor = resolveActor(req, req.body?.actor);
+    const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
     const cleanReason = truncateStr(reason, 300);
 
     if (!cleanReason) {
@@ -2793,6 +2867,12 @@ app.post(
       ]);
       if (saleRows.length === 0) throw new HttpError(404, 'La venta seleccionada ya no existe.');
       const sale = saleRows[0];
+      if (authUserRecord.rol !== 'admin' && sale.branch_id !== authUserRecord.sucursal_asignada) {
+        throw new HttpError(
+          403,
+          'Acceso denegado. Solo puedes registrar devoluciones en tu sucursal asignada.'
+        );
+      }
       if (sale.status === 'cancelada') {
         throw new HttpError(409, 'No se puede devolver una venta que ya fue cancelada.');
       }
@@ -3687,9 +3767,25 @@ async function assertOpenCashShiftInTx(conn, branchId) {
 // 11. Cortes y Cierres de Caja (/api/cash-closures y alias /api/cash-registers)
 // -----------------------------------------------------------------------------
 const getCashClosuresHandler = asyncHandler(async (req, res) => {
-  const branchId = req.query.branchId ? String(req.query.branchId) : null;
-  const whereClause = branchId ? 'WHERE branch_id = ?' : '';
-  const params = branchId ? [branchId] : [];
+  const authUserRecord = await getAuthenticatedUserRecord(req);
+  const requestedBranchId = req.query.branchId ? String(req.query.branchId) : null;
+
+  if (authUserRecord.rol !== 'admin') {
+    const assignedBranch = authUserRecord.sucursal_asignada;
+    if (requestedBranchId && requestedBranchId !== assignedBranch) {
+      res.json([]);
+      return;
+    }
+    const [rows] = await pool.query(
+      "SELECT * FROM cash_closures WHERE branch_id = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 10",
+      [assignedBranch]
+    );
+    res.json(rows.map(mapCashClosureRow));
+    return;
+  }
+
+  const whereClause = requestedBranchId ? 'WHERE branch_id = ?' : '';
+  const params = requestedBranchId ? [requestedBranchId] : [];
   const [rows] = await pool.query(
     `SELECT * FROM cash_closures ${whereClause} ORDER BY opened_at DESC LIMIT 100`,
     params
@@ -3698,17 +3794,38 @@ const getCashClosuresHandler = asyncHandler(async (req, res) => {
 });
 
 const getCashClosureByIdHandler = asyncHandler(async (req, res) => {
+  const authUserRecord = await getAuthenticatedUserRecord(req);
   const [rows] = await pool.query('SELECT * FROM cash_closures WHERE id = ? LIMIT 1', [
     req.params.id,
   ]);
   if (rows.length === 0) throw new HttpError(404, 'Corte de caja no encontrado.');
-  res.json(mapCashClosureRow(rows[0]));
+
+  const row = rows[0];
+  if (
+    authUserRecord.rol !== 'admin' &&
+    (row.status !== 'open' || row.branch_id !== authUserRecord.sucursal_asignada)
+  ) {
+    throw new HttpError(
+      403,
+      'Acceso denegado. El historial de cortes de caja es exclusivo para administradores.'
+    );
+  }
+
+  res.json(mapCashClosureRow(row));
 });
 
 const openCashClosureHandler = asyncHandler(async (req, res) => {
+  const authUserRecord = await getAuthenticatedUserRecord(req);
   const { branchId, branchName, openingFund = 0 } = req.body || {};
-  const actor = resolveActor(req, req.body?.actor);
+  const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
   if (!branchId) throw new HttpError(400, 'La sucursal es obligatoria.');
+
+  if (authUserRecord.rol !== 'admin' && branchId !== authUserRecord.sucursal_asignada) {
+    throw new HttpError(
+      403,
+      'Acceso denegado. Solo puedes abrir la caja de tu sucursal asignada.'
+    );
+  }
 
   const shiftId = generateId('caja');
   const folio = formatCashShiftFolio(branchId);
@@ -3757,10 +3874,11 @@ const openCashClosureHandler = asyncHandler(async (req, res) => {
 });
 
 const closeCashClosureHandler = asyncHandler(async (req, res) => {
+  const authUserRecord = await getAuthenticatedUserRecord(req);
   const shiftId = req.params.id;
   const { shift, branchId, branchName, summary, countedCash = 0, difference = 0, observations = '' } =
     req.body || {};
-  const actor = resolveActor(req, req.body?.actor);
+  const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
 
   const diffNum = Number(difference || 0);
   const diffLabel =
@@ -3776,6 +3894,12 @@ const closeCashClosureHandler = asyncHandler(async (req, res) => {
     ]);
     if (existing.length === 0) throw new HttpError(404, 'Turno de caja no encontrado.');
     const row = existing[0];
+    if (authUserRecord.rol !== 'admin' && row.branch_id !== authUserRecord.sucursal_asignada) {
+      throw new HttpError(
+        403,
+        'Acceso denegado. Solo puedes realizar el corte de caja de tu sucursal asignada.'
+      );
+    }
 
     await conn.query(
       `UPDATE cash_closures SET

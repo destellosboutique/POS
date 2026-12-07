@@ -76,7 +76,7 @@ export function DashboardShell() {
     hasPermission('discardStock');
   const canAccessPromotions =
     isAdmin || canAccessPos || canAccessLayaways || canAccessInventory;
-  const canAccessAudits = canAccessInventory;
+  const canAccessAudits = isAdmin;
   const canReadProducts = canAccessPos || canAccessLayaways || canAccessInventory || isAdmin;
   const canReadCustomers = canAccessPos || canAccessLayaways || canAccessCustomers;
 
