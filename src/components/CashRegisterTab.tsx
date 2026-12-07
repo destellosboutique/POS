@@ -871,16 +871,17 @@ export function CashRegisterTab({
                                     <Minus className="w-3 h-3" />
                                   </button>
                                   <input
-                                    type="number"
-                                    min={0}
-                                    step={1}
+                                    type="text"
                                     inputMode="numeric"
+                                    pattern="[0-9]*"
                                     aria-label={`Cantidad de ${denom.label}`}
-                                    value={qty}
-                                    onChange={(e) =>
-                                      updateDenominationCount(denom.key, Number(e.target.value))
-                                    }
-                                    className="w-12 rounded border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 px-1.5 py-0.5 text-center font-mono-tabular text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-amber-600/50"
+                                    value={String(qty)}
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    onChange={(e) => {
+                                      const digits = e.target.value.replace(/\D+/g, '');
+                                      updateDenominationCount(denom.key, digits ? Number(digits) : 0);
+                                    }}
+                                    className="w-12 rounded border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 px-1.5 py-0.5 text-center font-mono-tabular text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-amber-600/50 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                   />
                                   <button
                                     type="button"
@@ -940,16 +941,17 @@ export function CashRegisterTab({
                                     <Minus className="w-3 h-3" />
                                   </button>
                                   <input
-                                    type="number"
-                                    min={0}
-                                    step={1}
+                                    type="text"
                                     inputMode="numeric"
+                                    pattern="[0-9]*"
                                     aria-label={`Cantidad de ${denom.label}`}
-                                    value={qty}
-                                    onChange={(e) =>
-                                      updateDenominationCount(denom.key, Number(e.target.value))
-                                    }
-                                    className="w-12 rounded border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 px-1.5 py-0.5 text-center font-mono-tabular text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-amber-600/50"
+                                    value={String(qty)}
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    onChange={(e) => {
+                                      const digits = e.target.value.replace(/\D+/g, '');
+                                      updateDenominationCount(denom.key, digits ? Number(digits) : 0);
+                                    }}
+                                    className="w-12 rounded border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 px-1.5 py-0.5 text-center font-mono-tabular text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-amber-600/50 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                   />
                                   <button
                                     type="button"
@@ -979,21 +981,12 @@ export function CashRegisterTab({
                 </div>
 
                 <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label
-                      htmlFor="counted-cash-input"
-                      className="text-xs font-medium text-stone-700 dark:text-zinc-300"
-                    >
-                      Efectivo físico contado (MXN) *
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setCountedCashInput(String(shiftSummary.expectedCashTotal))}
-                      className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
-                    >
-                      Igualar a esperado
-                    </button>
-                  </div>
+                  <label
+                    htmlFor="counted-cash-input"
+                    className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
+                  >
+                    Efectivo físico contado (MXN) *
+                  </label>
                   <input
                     id="counted-cash-input"
                     type="number"
