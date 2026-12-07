@@ -2411,6 +2411,8 @@ app.post(
     const safeDiscountValue = Math.max(0, Number(Number(discountValue || 0).toFixed(2)));
 
     const createdSale = await withTransaction(async (conn) => {
+      await assertOpenCashShiftInTx(conn, branchId);
+
       const [counterRows] = await conn.query(
         'SELECT last_sequence FROM folio_counters WHERE counter_key = ? FOR UPDATE',
         [branchId]
@@ -2797,6 +2799,8 @@ app.post(
       if (sale.status === 'devuelta') {
         throw new HttpError(409, 'Esta venta ya fue devuelta en su totalidad.');
       }
+
+      await assertOpenCashShiftInTx(conn, sale.branch_id);
 
       const [saleItemRows] = await conn.query(
         'SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id ASC FOR UPDATE',
@@ -3200,6 +3204,8 @@ app.post(
     }
 
     const result = await withTransaction(async (conn) => {
+      await assertOpenCashShiftInTx(conn, branchId);
+
       const counterKey = `layaway_${branchId}`;
       const [counterRows] = await conn.query(
         'SELECT last_sequence FROM folio_counters WHERE counter_key = ? FOR UPDATE',
@@ -3472,6 +3478,9 @@ app.post(
       if (fresh.status !== 'activo') {
         throw new HttpError(409, 'Este apartado ya no admite abonos porque no está activo.');
       }
+
+      await assertOpenCashShiftInTx(conn, fresh.branch_id);
+
       const currentRemaining = Number(fresh.remaining_balance || 0);
       if (payAmount > currentRemaining + 0.001) {
         throw new HttpError(
@@ -3660,6 +3669,20 @@ app.post(
   })
 );
 
+// Helper para exigir caja abierta dentro de transacciones críticas
+async function assertOpenCashShiftInTx(conn, branchId) {
+  const [openRows] = await conn.query(
+    "SELECT id FROM cash_closures WHERE branch_id = ? AND status = 'open' LIMIT 1 FOR UPDATE",
+    [branchId]
+  );
+  if (openRows.length === 0) {
+    throw new HttpError(
+      409,
+      'No hay una caja abierta en esta sucursal. Abre caja antes de registrar operaciones.'
+    );
+  }
+}
+
 // -----------------------------------------------------------------------------
 // 11. Cortes y Cierres de Caja (/api/cash-closures y alias /api/cash-registers)
 // -----------------------------------------------------------------------------
@@ -3691,6 +3714,17 @@ const openCashClosureHandler = asyncHandler(async (req, res) => {
   const folio = formatCashShiftFolio(branchId);
 
   await withTransaction(async (conn) => {
+    const [existingOpen] = await conn.query(
+      "SELECT id, folio FROM cash_closures WHERE branch_id = ? AND status = 'open' LIMIT 1 FOR UPDATE",
+      [branchId]
+    );
+    if (existingOpen.length > 0) {
+      throw new HttpError(
+        409,
+        `Ya existe una caja abierta (${existingOpen[0].folio}) en esta sucursal.`
+      );
+    }
+
     await conn.query(
       `INSERT INTO cash_closures (
         id, folio, branch_id, branch_name, status, opening_fund,

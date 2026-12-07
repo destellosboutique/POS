@@ -8,6 +8,7 @@ import {
   CreditCard,
   Eye,
   Gift,
+  Lock,
   Minus,
   PackageCheck,
   Plus,
@@ -19,7 +20,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { layawayService } from '../services/dataProvider';
+import { layawayService, salesService } from '../services/dataProvider';
 import {
   formatCurrency,
   formatDateTime,
@@ -35,6 +36,7 @@ import {
   FIELD_LIMITS,
   LAYAWAY_STATUS_LABELS,
   type BranchId,
+  type CashRegisterShift,
   type Customer,
   type Layaway,
   type LayawayPayment,
@@ -50,9 +52,15 @@ interface LayawaysViewProps {
   products: Product[];
   customers: Customer[];
   promotions?: Promotion[];
+  onGoToPos?: () => void;
 }
 
-export function LayawaysView({ products, customers, promotions = [] }: LayawaysViewProps) {
+export function LayawaysView({
+  products,
+  customers,
+  promotions = [],
+  onGoToPos,
+}: LayawaysViewProps) {
   const {
     profile,
     branches,
@@ -96,6 +104,34 @@ export function LayawaysView({ products, customers, promotions = [] }: LayawaysV
   >(null);
 
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [cashShifts, setCashShifts] = useState<CashRegisterShift[]>([]);
+  const [loadingCashShift, setLoadingCashShift] = useState(true);
+
+  useEffect(() => {
+    if (!profile) return;
+    setLoadingCashShift(true);
+    setCashShifts([]);
+
+    const unsub = salesService.subscribeCashShifts(
+      activeBranch,
+      (list) => {
+        setCashShifts(list);
+        setLoadingCashShift(false);
+      },
+      (err) => {
+        setLoadingCashShift(false);
+        console.error(err);
+      }
+    );
+
+    return () => unsub();
+  }, [profile?.id, activeBranch]);
+
+  const activeBranchOpenShift = useMemo(
+    () => cashShifts.find((s) => s.status === 'open') || null,
+    [cashShifts]
+  );
+  const isCashRegisterBlocked = !loadingCashShift && !activeBranchOpenShift;
 
   useEffect(() => {
     if (!profile) return;
@@ -238,14 +274,47 @@ export function LayawaysView({ products, customers, promotions = [] }: LayawaysV
 
             <button
               type="button"
+              disabled={loadingCashShift || isCashRegisterBlocked}
               onClick={() => setShowCreateModal(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title={
+                isCashRegisterBlocked
+                  ? `Abre caja en Punto de Venta para ${getBranchName(activeBranch)} antes de crear apartados`
+                  : undefined
+              }
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Plus className="w-4 h-4" />
               <span>Nuevo Apartado</span>
             </button>
           </div>
         </div>
+
+        {isCashRegisterBlocked && (
+          <div className="rounded-xl border border-amber-300 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/35 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-amber-100 dark:bg-amber-900/50 border border-amber-200 dark:border-amber-800 flex items-center justify-center text-amber-800 dark:text-amber-300 shrink-0">
+                <Lock className="w-4 h-4" />
+              </div>
+              <div className="text-xs sm:text-sm text-amber-950 dark:text-amber-100">
+                <p className="font-semibold">
+                  Caja cerrada en {getBranchName(activeBranch)}
+                </p>
+                <p className="text-amber-800 dark:text-amber-300 mt-0.5">
+                  No es posible registrar nuevos apartados ni abonos en esta sucursal hasta abrir caja en el Punto de Venta.
+                </p>
+              </div>
+            </div>
+            {onGoToPos && (
+              <button
+                type="button"
+                onClick={onGoToPos}
+                className="px-3.5 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Abrir Caja en Punto de Venta
+              </button>
+            )}
+          </div>
+        )}
 
         {toast && (
           <div
@@ -318,8 +387,9 @@ export function LayawaysView({ products, customers, promotions = [] }: LayawaysV
             </p>
             <button
               type="button"
+              disabled={loadingCashShift || isCashRegisterBlocked}
               onClick={() => setShowCreateModal(true)}
-              className="mt-6 inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-sm font-medium cursor-pointer"
+              className="mt-6 inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-sm font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Plus className="w-4 h-4" />
               <span>Crear primer apartado</span>
@@ -414,8 +484,17 @@ export function LayawaysView({ products, customers, promotions = [] }: LayawaysV
                             {layaway.status === 'activo' && (
                               <button
                                 type="button"
+                                disabled={
+                                  layaway.branchId === activeBranch &&
+                                  (loadingCashShift || isCashRegisterBlocked)
+                                }
                                 onClick={() => setPaymentModalLayaway(layaway)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-xs font-medium cursor-pointer"
+                                title={
+                                  layaway.branchId === activeBranch && isCashRegisterBlocked
+                                    ? 'Abre caja en Punto de Venta para registrar abonos'
+                                    : undefined
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-xs font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                               >
                                 <Wallet className="w-3.5 h-3.5" />
                                 <span>Registrar Abono</span>
@@ -471,6 +550,7 @@ export function LayawaysView({ products, customers, promotions = [] }: LayawaysV
       {showCreateModal && (
         <CreateLayawayModal
           activeBranch={activeBranch}
+          hasOpenShift={Boolean(activeBranchOpenShift)}
           products={products}
           customers={customers}
           promotions={promotions}
@@ -558,6 +638,7 @@ function getDraftLineKey(line: { product: Product; isPromo?: boolean }): string 
 
 interface CreateLayawayModalProps {
   activeBranch: BranchId;
+  hasOpenShift: boolean;
   products: Product[];
   customers: Customer[];
   promotions?: Promotion[];
@@ -570,6 +651,7 @@ interface CreateLayawayModalProps {
 
 function CreateLayawayModal({
   activeBranch,
+  hasOpenShift,
   products,
   customers,
   promotions = [],
@@ -829,6 +911,11 @@ function CreateLayawayModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    if (!hasOpenShift) {
+      setError('No hay una caja abierta en esta sucursal. Abre caja antes de registrar operaciones.');
+      return;
+    }
 
     if (!selectedCustomer) {
       setError('Debes vincular obligatoriamente un cliente del CRM.');
@@ -1338,7 +1425,7 @@ function CreateLayawayModal({
                 </button>
                 <button
                   type="submit"
-                  disabled={saving || !selectedCustomer || items.length === 0}
+                  disabled={saving || !hasOpenShift || !selectedCustomer || items.length === 0}
                   className="px-4 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-sm font-medium disabled:opacity-40 cursor-pointer"
                 >
                   {saving ? 'Reservando stock...' : 'Confirmar Apartado'}
@@ -1377,6 +1464,25 @@ function RegisterPaymentModal({ layaway, onClose, onPaid }: RegisterPaymentModal
   const [referenceInput, setReferenceInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [branchShifts, setBranchShifts] = useState<CashRegisterShift[]>([]);
+  const [loadingShift, setLoadingShift] = useState(true);
+
+  useEffect(() => {
+    setLoadingShift(true);
+    const unsub = salesService.subscribeCashShifts(
+      layaway.branchId,
+      (list) => {
+        setBranchShifts(list);
+        setLoadingShift(false);
+      },
+      () => {
+        setLoadingShift(false);
+      }
+    );
+    return () => unsub();
+  }, [layaway.branchId]);
+
+  const hasOpenShift = branchShifts.some((s) => s.status === 'open');
 
   if (!profile) return null;
 
@@ -1388,6 +1494,11 @@ function RegisterPaymentModal({ layaway, onClose, onPaid }: RegisterPaymentModal
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    if (!hasOpenShift) {
+      setError('No hay una caja abierta en esta sucursal. Abre caja antes de registrar operaciones.');
+      return;
+    }
 
     if (parsedAmount <= 0) {
       setError('El monto del abono debe ser mayor a $0.00.');
@@ -1466,6 +1577,15 @@ function RegisterPaymentModal({ layaway, onClose, onPaid }: RegisterPaymentModal
               </span>
             </div>
           </div>
+
+          {!loadingShift && !hasOpenShift && (
+            <div className="rounded-lg border border-amber-300 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
+              <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                No hay una caja abierta en <strong>{layaway.branchName}</strong>. Abre caja en el Punto de Venta antes de registrar este abono.
+              </span>
+            </div>
+          )}
 
           {error && (
             <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
@@ -1601,8 +1721,8 @@ function RegisterPaymentModal({ layaway, onClose, onPaid }: RegisterPaymentModal
             </button>
             <button
               type="submit"
-              disabled={saving}
-              className="px-4 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-sm font-medium disabled:opacity-50 cursor-pointer"
+              disabled={saving || loadingShift || !hasOpenShift}
+              className="px-4 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               {saving ? 'Aplicando abono...' : 'Registrar Abono y Recibo'}
             </button>

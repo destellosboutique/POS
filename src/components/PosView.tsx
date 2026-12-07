@@ -9,6 +9,7 @@ import {
   CreditCard,
   Gift,
   Layers,
+  Lock,
   Minus,
   Plus,
   Printer,
@@ -17,6 +18,7 @@ import {
   Search,
   ShoppingBag,
   Trash2,
+  Unlock,
   UserCheck,
   UserPlus,
   X,
@@ -39,6 +41,7 @@ import { resolveAutoPromotionsForProduct } from '../lib/promotions';
 import {
   FIELD_LIMITS,
   type BranchId,
+  type CashRegisterShift,
   type Customer,
   type DiscountType,
   type PaymentMethod,
@@ -159,6 +162,12 @@ export function PosView({
     (SaleReturn & { issuedLocallyAt?: Date }) | null
   >(null);
 
+  const [cashShifts, setCashShifts] = useState<CashRegisterShift[]>([]);
+  const [loadingCashShift, setLoadingCashShift] = useState(true);
+  const [openingFundInput, setOpeningFundInput] = useState('');
+  const [openingShiftSubmitting, setOpeningShiftSubmitting] = useState(false);
+  const [openingShiftError, setOpeningShiftError] = useState<string | null>(null);
+
   const barcodeRef = useRef<HTMLInputElement>(null);
 
   const isAdmin = profile?.rol === 'admin';
@@ -174,11 +183,44 @@ export function PosView({
     }
   }, [isAdmin, operatingScope]);
 
+  const openShift = useMemo(
+    () => cashShifts.find((s) => s.status === 'open') || null,
+    [cashShifts]
+  );
+
+  // Subscribe to cash_closures for activeBranch to enforce mandatory open register
   useEffect(() => {
-    if (posTab === 'register') {
+    if (!profile) return;
+    setLoadingCashShift(true);
+    setCashShifts([]);
+    setOpeningFundInput('');
+    setOpeningShiftError(null);
+
+    const unsub = salesService.subscribeCashShifts(
+      activeBranch,
+      (list) => {
+        const sorted = [...list].sort((a, b) => {
+          const ta = toMillis(a.openedAt) || Date.now();
+          const tb = toMillis(b.openedAt) || Date.now();
+          return tb - ta;
+        });
+        setCashShifts(sorted);
+        setLoadingCashShift(false);
+      },
+      (err) => {
+        setLoadingCashShift(false);
+        console.error(err);
+      }
+    );
+
+    return () => unsub();
+  }, [profile?.id, activeBranch]);
+
+  useEffect(() => {
+    if (posTab === 'register' && openShift) {
       barcodeRef.current?.focus();
     }
-  }, [posTab, activeBranch]);
+  }, [posTab, activeBranch, openShift]);
 
   // Adjust cart quantities if admin switches active branch
   useEffect(() => {
@@ -810,6 +852,7 @@ export function PosView({
 
   useBarcodeScanner({
     enabled:
+      Boolean(openShift) &&
       hardware.globalScannerEnabled &&
       posTab === 'register' &&
       !completedSale &&
@@ -930,7 +973,58 @@ export function PosView({
           !mixedCashInsufficient
         : true);
 
+  const handleOpenShift = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOpeningShiftError(null);
+
+    if (openShift) return;
+
+    const parsedFund = Number(openingFundInput === '' ? '0' : openingFundInput);
+    if (!Number.isFinite(parsedFund) || parsedFund < 0) {
+      setOpeningShiftError(
+        'El fondo inicial en efectivo debe ser un monto igual o mayor a $0.00.'
+      );
+      return;
+    }
+
+    const cleanOpeningFund = round2(parsedFund);
+    setOpeningShiftSubmitting(true);
+    try {
+      const { folio } = await salesService.openCashShift(
+        {
+          branchId: activeBranch,
+          branchName: getBranchName(activeBranch),
+          openingFund: cleanOpeningFund,
+        },
+        {
+          id: profile.id,
+          nombreCompleto: profile.nombreCompleto,
+          usuario: profile.usuario,
+          sucursalAsignada: profile.sucursalAsignada,
+        }
+      );
+      setOpeningFundInput('');
+      showScanFeedback(
+        'success',
+        `Caja abierta (${folio}) con fondo inicial de ${formatCurrency(cleanOpeningFund)}.`
+      );
+    } catch (err) {
+      setOpeningShiftError(
+        err instanceof Error ? err.message : 'No se pudo abrir la caja en esta sucursal.'
+      );
+    } finally {
+      setOpeningShiftSubmitting(false);
+    }
+  };
+
   const executeSaleTransaction = async () => {
+    if (!openShift) {
+      showScanFeedback(
+        'error',
+        'No hay una caja abierta en esta sucursal. Abre caja antes de registrar operaciones.'
+      );
+      return;
+    }
     if (cart.length === 0) return;
     if (paymentMethod === 'Efectivo' && cashReceived < total) {
       showScanFeedback('error', 'El efectivo recibido es menor al total a cobrar.');
@@ -1103,6 +1197,13 @@ export function PosView({
 
   const executeSaleReturnTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!openShift) {
+      setReturnFeedback({
+        type: 'error',
+        text: 'No hay una caja abierta en esta sucursal. Abre caja antes de registrar operaciones.',
+      });
+      return;
+    }
     if (!selectedReturnSale) return;
     if (selectedReturnSale.status === 'cancelada' || selectedReturnSale.status === 'devuelta') {
       setReturnFeedback({
@@ -1243,6 +1344,108 @@ export function PosView({
     }
   };
 
+  const renderCashShiftLoading = () => (
+    <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-8 max-w-xl mx-auto space-y-4">
+      <div className="h-6 w-56 rounded-md bg-stone-100 dark:bg-zinc-800 animate-pulse" />
+      <div className="h-4 w-full rounded-md bg-stone-100 dark:bg-zinc-800 animate-pulse" />
+      <div className="h-11 w-full rounded-lg bg-stone-100 dark:bg-zinc-800 animate-pulse" />
+      <div className="h-11 w-full rounded-lg bg-stone-100 dark:bg-zinc-800 animate-pulse" />
+    </div>
+  );
+
+  const renderMandatoryOpenShiftCard = () => {
+    const branchLabel = getBranchName(activeBranch);
+    return (
+      <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-zinc-900 p-6 sm:p-8 shadow-xs max-w-xl mx-auto">
+        <div className="space-y-5">
+          <div className="flex items-start gap-4">
+            <div className="w-12 h-12 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900/60 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
+              <Lock className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-lg font-semibold text-stone-900 dark:text-zinc-100">
+                  Apertura de Caja Obligatoria
+                </h2>
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                  Caja cerrada
+                </span>
+              </div>
+              <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
+                No existe una caja abierta para <strong className="text-stone-900 dark:text-zinc-100">{branchLabel}</strong>. Abre el turno indicando tu fondo inicial para habilitar cobros, devoluciones y apartados.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3.5 text-xs">
+            <div>
+              <span className="block text-stone-500 dark:text-zinc-400">Sucursal activa</span>
+              <span className="font-semibold text-stone-900 dark:text-zinc-100">{branchLabel}</span>
+            </div>
+            <div>
+              <span className="block text-stone-500 dark:text-zinc-400">Usuario en turno</span>
+              <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                {profile.nombreCompleto}{' '}
+                <span className="font-normal text-stone-500 dark:text-zinc-400">
+                  (@{profile.usuario})
+                </span>
+              </span>
+            </div>
+          </div>
+
+          {openingShiftError && (
+            <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+              {openingShiftError}
+            </div>
+          )}
+
+          <form onSubmit={handleOpenShift} className="space-y-4">
+            <div>
+              <label
+                htmlFor="pos-opening-fund-input"
+                className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
+              >
+                Fondo Inicial de Caja ($)
+              </label>
+              <div className="relative">
+                <Banknote className="w-4 h-4 text-stone-400 dark:text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="pos-opening-fund-input"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={openingFundInput}
+                  onChange={(e) => {
+                    setOpeningFundInput(e.target.value);
+                    setOpeningShiftError(null);
+                  }}
+                  placeholder="0.00"
+                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-10 pr-4 py-2.5 text-base font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                />
+              </div>
+              <p className="text-[11px] text-stone-500 dark:text-zinc-400 mt-1.5">
+                Se registrará el folio de apertura y se sumará al efectivo esperado al realizar el corte de caja.
+              </p>
+            </div>
+
+            <button
+              type="submit"
+              disabled={openingShiftSubmitting}
+              className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
+            >
+              <Unlock className="w-4 h-4" />
+              <span>
+                {openingShiftSubmitting
+                  ? 'Abriendo caja...'
+                  : 'Abrir Caja y Comenzar a Operar'}
+              </span>
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-6">
       {/* Header & Branch Selector (hidden on print when any ticket/closure print modal is open) */}
@@ -1252,9 +1455,23 @@ export function PosView({
         }`}
       >
         <div>
-          <h1 className="text-2xl font-semibold text-stone-900 dark:text-zinc-100 tracking-tight">
-            Punto de Venta
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-2xl font-semibold text-stone-900 dark:text-zinc-100 tracking-tight">
+              Punto de Venta
+            </h1>
+            {!loadingCashShift &&
+              (openShift ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-xs font-medium text-emerald-800 dark:text-emerald-300 font-mono-tabular">
+                  <Unlock className="w-3 h-3" />
+                  <span>Caja abierta · {openShift.folio}</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-xs font-medium text-amber-800 dark:text-amber-300">
+                  <Lock className="w-3 h-3" />
+                  <span>Caja cerrada</span>
+                </span>
+              ))}
+          </div>
           <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
             Cobro en caja, devoluciones, tickets y corte por turno · Sucursal activa:{' '}
             <span className="font-medium text-stone-900 dark:text-zinc-200">
@@ -1343,10 +1560,16 @@ export function PosView({
           activeBranch={activeBranch}
           sales={recentSales}
           onPrintingChange={setIsPrintingClosure}
+          onGoToRegister={() => setPosTab('register')}
         />
       ) : (
         <div className={completedSale || completedReturn ? 'space-y-6 no-print' : 'space-y-6'}>
           {posTab === 'returns' ? (
+            loadingCashShift ? (
+              renderCashShiftLoading()
+            ) : !openShift ? (
+              renderMandatoryOpenShiftCard()
+            ) : (
             <div className="space-y-6">
               {returnFeedback && (
                 <div
@@ -2022,6 +2245,7 @@ export function PosView({
                 )}
               </div>
             </div>
+            )
           ) : posTab === 'history' ? (
           <div className="space-y-4">
             {/* Folio & Date Search Controls */}
@@ -2269,6 +2493,10 @@ export function PosView({
               )}
             </div>
           </div>
+        ) : loadingCashShift ? (
+          renderCashShiftLoading()
+        ) : !openShift ? (
+          renderMandatoryOpenShiftCard()
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* Left: Scanner + Product Catalog */}

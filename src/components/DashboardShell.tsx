@@ -444,6 +444,7 @@ export function DashboardShell() {
               products={products}
               customers={customers}
               promotions={promotions}
+              onGoToPos={canAccessPos ? () => setActiveTab('pos') : undefined}
             />
           )}
           {activeTab === 'customers' && canAccessCustomers && (

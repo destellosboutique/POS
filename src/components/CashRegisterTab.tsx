@@ -7,10 +7,11 @@ import {
   CheckCircle2,
   Clock,
   CreditCard,
+  Eye,
   History,
   Lock,
   Printer,
-  Unlock,
+  X,
 } from 'lucide-react';
 import { layawayService, salesService } from '../services/dataProvider';
 import {
@@ -35,6 +36,7 @@ interface CashRegisterTabProps {
   activeBranch: BranchId;
   sales: Sale[];
   onPrintingChange?: (printing: boolean) => void;
+  onGoToRegister?: () => void;
 }
 
 type PrintableShift = CashRegisterShift & {
@@ -50,6 +52,7 @@ export function CashRegisterTab({
   activeBranch,
   sales,
   onPrintingChange,
+  onGoToRegister,
 }: CashRegisterTabProps) {
   const { profile, getBranchName } = useAuth();
 
@@ -59,9 +62,6 @@ export function CashRegisterTab({
   const [loadingPayments, setLoadingPayments] = useState(true);
   const [saleReturns, setSaleReturns] = useState<SaleReturn[]>([]);
   const [loadingReturns, setLoadingReturns] = useState(true);
-
-  const [openingFundInput, setOpeningFundInput] = useState('');
-  const [openingSubmitting, setOpeningSubmitting] = useState(false);
 
   const [countedCashInput, setCountedCashInput] = useState('');
   const [observations, setObservations] = useState('');
@@ -73,6 +73,7 @@ export function CashRegisterTab({
   } | null>(null);
 
   const [printingShift, setPrintingShift] = useState<PrintableShift | null>(null);
+  const [inspectedShift, setInspectedShift] = useState<CashRegisterShift | null>(null);
 
   useEffect(() => {
     onPrintingChange?.(Boolean(printingShift));
@@ -148,10 +149,10 @@ export function CashRegisterTab({
 
   // Reset form inputs when switching branch
   useEffect(() => {
-    setOpeningFundInput('');
     setCountedCashInput('');
     setObservations('');
     setFeedback(null);
+    setInspectedShift(null);
   }, [activeBranch]);
 
   const openShift = useMemo(
@@ -300,60 +301,6 @@ export function CashRegisterTab({
   const rawDiff = hasCountedCash ? round2(countedCash - shiftSummary.expectedCashTotal) : 0;
   const difference = Math.abs(rawDiff) < 0.01 ? 0 : rawDiff;
 
-  const handleOpenShift = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFeedback(null);
-
-    if (openShift) {
-      setFeedback({
-        type: 'error',
-        text: `Ya existe un turno de caja abierto en ${branchName}.`,
-      });
-      return;
-    }
-
-    const parsedFund = Number(openingFundInput === '' ? '0' : openingFundInput);
-    if (!Number.isFinite(parsedFund) || parsedFund < 0) {
-      setFeedback({
-        type: 'error',
-        text: 'El fondo inicial en efectivo debe ser un monto igual o mayor a $0.00.',
-      });
-      return;
-    }
-
-    const cleanOpeningFund = round2(parsedFund);
-
-    setOpeningSubmitting(true);
-    try {
-      const { folio } = await salesService.openCashShift(
-        {
-          branchId: activeBranch,
-          branchName,
-          openingFund: cleanOpeningFund,
-        },
-        {
-          id: profile.id,
-          nombreCompleto: profile.nombreCompleto,
-          usuario: profile.usuario,
-          sucursalAsignada: profile.sucursalAsignada,
-        }
-      );
-
-      setOpeningFundInput('');
-      setFeedback({
-        type: 'success',
-        text: `Caja abierta (${folio}) con fondo inicial de ${formatCurrency(cleanOpeningFund)}.`,
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo abrir el turno de caja.',
-      });
-    } finally {
-      setOpeningSubmitting(false);
-    }
-  };
-
   const handleCloseShift = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
@@ -470,55 +417,31 @@ export function CashRegisterTab({
             ))}
           </div>
         ) : !openShift ? (
-          /* Apertura de Caja Card */
-          <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 sm:p-8">
-            <div className="max-w-lg mx-auto space-y-5">
-              <div className="flex items-start gap-4">
-                <div className="w-11 h-11 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
-                  <Unlock className="w-5 h-5" />
-                </div>
-                <div>
-                  <h2 className="text-lg font-semibold text-stone-900 dark:text-zinc-100">
-                    Apertura de Caja — {branchName}
-                  </h2>
-                  <p className="text-sm text-stone-500 dark:text-zinc-400 mt-1">
-                    No hay un turno abierto actualmente en esta sucursal. Registra el fondo inicial en efectivo para comenzar a contabilizar ventas directas y abonos de apartados del turno.
-                  </p>
-                </div>
+          /* Estado sin turno abierto (enfoque en monitoreo e historial) */
+          <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-4">
+              <div className="w-11 h-11 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
+                <Lock className="w-5 h-5" />
               </div>
-
-              <form onSubmit={handleOpenShift} className="space-y-4 pt-2">
-                <div>
-                  <label
-                    htmlFor="opening-fund-input"
-                    className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
-                  >
-                    Fondo inicial en efectivo (MXN)
-                  </label>
-                  <input
-                    id="opening-fund-input"
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={openingFundInput}
-                    onChange={(e) => setOpeningFundInput(e.target.value)}
-                    placeholder="0.00"
-                    className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3.5 py-2.5 text-base font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
-                  />
-                  <p className="text-[11px] text-stone-500 dark:text-zinc-400 mt-1.5">
-                    Este monto se sumará al efectivo de ventas y abonos para calcular el efectivo esperado al cierre.
-                  </p>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={openingSubmitting}
-                  className="w-full py-2.5 px-4 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
-                >
-                  {openingSubmitting ? 'Abriendo turno de caja...' : 'Abrir Turno de Caja'}
-                </button>
-              </form>
+              <div>
+                <h2 className="text-base font-semibold text-stone-900 dark:text-zinc-100">
+                  Sin turno abierto actualmente — {branchName}
+                </h2>
+                <p className="text-xs sm:text-sm text-stone-500 dark:text-zinc-400 mt-1 max-w-xl">
+                  Para comenzar a cobrar ventas, devoluciones o apartados en esta sucursal, abre la caja registrando tu fondo inicial desde la pestaña <span className="font-medium text-stone-700 dark:text-zinc-300">Caja / Cobro</span>. Aquí debajo puedes consultar y auditar todos los cortes anteriores.
+                </p>
+              </div>
             </div>
+
+            {onGoToRegister && (
+              <button
+                type="button"
+                onClick={onGoToRegister}
+                className="px-4 py-2.5 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Ir a Caja / Cobro para Abrir
+              </button>
+            )}
           </div>
         ) : (
           /* Active Shift Summary + Arqueo y Cierre */
@@ -922,14 +845,24 @@ export function CashRegisterTab({
                           {formatCurrency(shift.grandTotalIncome || 0)}
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => setPrintingShift(shift)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-stone-200 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                            <span>Ver / Imprimir</span>
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setInspectedShift(shift)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-stone-200 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>Ver desglose</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPrintingShift(shift)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-stone-200 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                              <span>Imprimir</span>
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -940,6 +873,237 @@ export function CashRegisterTab({
           )}
         </div>
       </div>
+
+      {/* Historical Closure Breakdown Inspection Modal */}
+      {inspectedShift && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 no-print"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Desglose de cierre ${inspectedShift.folio}`}
+        >
+          <div className="w-full max-w-2xl rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-2xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-stone-200 dark:border-zinc-800">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-semibold text-stone-900 dark:text-zinc-100">
+                    Desglose de Cierre ·{' '}
+                    <span className="font-mono-tabular">{inspectedShift.folio}</span>
+                  </h3>
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-stone-100 dark:bg-zinc-800 text-stone-700 dark:text-zinc-300">
+                    {inspectedShift.branchName || branchName}
+                  </span>
+                </div>
+                <p className="text-xs text-stone-500 dark:text-zinc-400 mt-1">
+                  Apertura: {inspectedShift.openedByName} ({formatDateTime(inspectedShift.openedAt)}) · Cierre:{' '}
+                  {inspectedShift.closedByName || inspectedShift.openedByName} (
+                  {formatDateTime(inspectedShift.closedAt || inspectedShift.openedAt)})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectedShift(null)}
+                className="p-1.5 rounded-lg text-stone-500 hover:text-stone-900 hover:bg-stone-100 dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                aria-label="Cerrar detalle"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5 overflow-y-auto">
+              {/* Top KPI Cards */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
+                  <span className="block text-[11px] text-stone-500 dark:text-zinc-400">
+                    Fondo inicial
+                  </span>
+                  <span className="mt-1 block font-mono-tabular text-sm font-bold text-stone-900 dark:text-zinc-100">
+                    {formatCurrency(inspectedShift.openingFund || 0)}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
+                  <span className="block text-[11px] text-stone-500 dark:text-zinc-400">
+                    Esperado efectivo
+                  </span>
+                  <span className="mt-1 block font-mono-tabular text-sm font-bold text-stone-900 dark:text-zinc-100">
+                    {formatCurrency(inspectedShift.expectedCashTotal || 0)}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
+                  <span className="block text-[11px] text-stone-500 dark:text-zinc-400">
+                    Efectivo contado
+                  </span>
+                  <span className="mt-1 block font-mono-tabular text-sm font-bold text-stone-900 dark:text-zinc-100">
+                    {formatCurrency(inspectedShift.countedCash || 0)}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
+                  <span className="block text-[11px] text-stone-500 dark:text-zinc-400">
+                    Diferencia
+                  </span>
+                  <span className="mt-1 block font-mono-tabular text-xs">
+                    {renderDiffStatus(Number(inspectedShift.difference) || 0)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Detailed Breakdown Table */}
+              <div className="overflow-x-auto rounded-lg border border-stone-200 dark:border-zinc-800">
+                <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                  <thead>
+                    <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-xs font-medium text-stone-500 dark:text-zinc-400">
+                      <th className="py-2.5 px-3.5">Concepto</th>
+                      <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Efectivo</th>
+                      <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Tarjeta</th>
+                      <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Transferencia</th>
+                      <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80">
+                    <tr>
+                      <td className="py-2.5 px-3.5">
+                        <div className="font-medium text-stone-900 dark:text-zinc-100">
+                          Ventas directas
+                        </div>
+                        <div className="text-[11px] text-stone-500 dark:text-zinc-400 font-mono-tabular">
+                          {inspectedShift.directSalesCount || 0} ticket(s)
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.directSalesCash || 0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.directSalesCard || 0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.directSalesTransfer || 0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular font-semibold">
+                        {formatCurrency(inspectedShift.directSalesTotal || 0)}
+                      </td>
+                    </tr>
+
+                    <tr>
+                      <td className="py-2.5 px-3.5">
+                        <div className="font-medium text-stone-900 dark:text-zinc-100">
+                          Abonos de apartados
+                        </div>
+                        <div className="text-[11px] text-stone-500 dark:text-zinc-400 font-mono-tabular">
+                          {inspectedShift.layawayPaymentsCount || 0} abono(s)
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.layawayCash || 0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.layawayCard || 0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.layawayTransfer || 0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular font-semibold">
+                        {formatCurrency(inspectedShift.layawayTotal || 0)}
+                      </td>
+                    </tr>
+
+                    <tr>
+                      <td className="py-2.5 px-3.5">
+                        <div className="font-medium text-red-700 dark:text-red-400">
+                          Devoluciones (-)
+                        </div>
+                        <div className="text-[11px] text-stone-500 dark:text-zinc-400 font-mono-tabular">
+                          {inspectedShift.returnsCount || 0} devolución(es)
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular text-red-700 dark:text-red-400">
+                        {(inspectedShift.returnsCash || 0) > 0
+                          ? `-${formatCurrency(inspectedShift.returnsCash || 0)}`
+                          : formatCurrency(0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular text-red-700 dark:text-red-400">
+                        {(inspectedShift.returnsCard || 0) > 0
+                          ? `-${formatCurrency(inspectedShift.returnsCard || 0)}`
+                          : formatCurrency(0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular text-red-700 dark:text-red-400">
+                        {(inspectedShift.returnsTransfer || 0) > 0
+                          ? `-${formatCurrency(inspectedShift.returnsTransfer || 0)}`
+                          : formatCurrency(0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular font-semibold text-red-700 dark:text-red-400">
+                        {(inspectedShift.returnsTotal || 0) > 0
+                          ? `-${formatCurrency(inspectedShift.returnsTotal || 0)}`
+                          : formatCurrency(0)}
+                      </td>
+                    </tr>
+
+                    <tr className="bg-stone-50/70 dark:bg-zinc-950/60">
+                      <td className="py-2.5 px-3.5 font-medium text-stone-700 dark:text-zinc-300">
+                        Fondo inicial de caja
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.openingFund || 0)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right text-stone-400 dark:text-zinc-600">—</td>
+                      <td className="py-2.5 px-3.5 text-right text-stone-400 dark:text-zinc-600">—</td>
+                      <td className="py-2.5 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.openingFund || 0)}
+                      </td>
+                    </tr>
+
+                    <tr className="bg-stone-100/70 dark:bg-zinc-800/50 font-semibold">
+                      <td className="py-3 px-3.5 text-stone-900 dark:text-zinc-100">
+                        Ingresos netos del turno
+                      </td>
+                      <td className="py-3 px-3.5 text-right font-mono-tabular text-emerald-700 dark:text-emerald-400">
+                        {formatCurrency(inspectedShift.expectedCashTotal || 0)}
+                      </td>
+                      <td className="py-3 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.totalCard || 0)}
+                      </td>
+                      <td className="py-3 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.totalTransfer || 0)}
+                      </td>
+                      <td className="py-3 px-3.5 text-right font-mono-tabular">
+                        {formatCurrency(inspectedShift.grandTotalIncome || 0)}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              {inspectedShift.observations && (
+                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-950 px-3.5 py-2.5 text-xs text-stone-700 dark:text-zinc-300">
+                  <span className="font-semibold">Observaciones: </span>
+                  <span>{inspectedShift.observations}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-4 border-t border-stone-200 dark:border-zinc-800 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setInspectedShift(null)}
+                className="px-4 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs sm:text-sm font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = inspectedShift;
+                  setInspectedShift(null);
+                  setPrintingShift(target);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-xs sm:text-sm font-medium cursor-pointer"
+              >
+                <Printer className="w-4 h-4" />
+                <span>Imprimir Comprobante</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Unified Thermal Printable Comprobante de Cierre de Caja Modal */}
       {printingShift && (
