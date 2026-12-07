@@ -16,46 +16,20 @@ import {
 import { promotionService, type PromotionUpsertInput } from '../services/dataProvider';
 import { useAuth } from '../context/AuthContext';
 import { formatCurrency, truncateStr } from '../lib/utils';
+import { getLocalTodayYmd, getPromotionValidityStatus } from '../lib/promotions';
 import {
   FIELD_LIMITS,
   type Product,
   type Promotion,
-  type PromotionBenefitType,
   type PromotionItem,
 } from '../types/boutique';
+
+export { getLocalTodayYmd, getPromotionValidityStatus };
 
 interface PromotionsViewProps {
   promotions: Promotion[];
   loading: boolean;
   products: Product[];
-}
-
-export function getLocalTodayYmd(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-export function getPromotionValidityStatus(
-  promo: Promotion,
-  todayYmd = getLocalTodayYmd()
-): {
-  code: 'vigente' | 'programada' | 'expirada' | 'inactiva';
-  label: string;
-  isCurrentlyValid: boolean;
-} {
-  if (!promo.active) {
-    return { code: 'inactiva', label: 'Inactiva', isCurrentlyValid: false };
-  }
-  if (promo.startDate && todayYmd < promo.startDate) {
-    return { code: 'programada', label: 'Programada', isCurrentlyValid: false };
-  }
-  if (promo.endDate && todayYmd > promo.endDate) {
-    return { code: 'expirada', label: 'Expirada', isCurrentlyValid: false };
-  }
-  return { code: 'vigente', label: 'Vigente', isCurrentlyValid: true };
 }
 
 export function PromotionsView({ promotions, loading, products }: PromotionsViewProps) {
@@ -169,7 +143,7 @@ export function PromotionsView({ promotions, loading, products }: PromotionsView
             Promociones y Paquetes
           </h1>
           <p className="mt-1 text-sm text-stone-500 dark:text-zinc-400">
-            Configura combos con precio especial o paquetes con artículos de regalo ($0.00) aplicables en Punto de Venta y Apartados.
+            Configura promociones con artículos de regalo incluidos ($0.00). Al escanear o agregar un producto principal en caja, los regalos se añadirán automáticamente al carrito.
           </p>
         </div>
 
@@ -346,19 +320,10 @@ export function PromotionsView({ promotions, loading, products }: PromotionsView
 
                   {/* Benefit & Date Row */}
                   <div className="flex flex-wrap items-center gap-2 text-xs">
-                    {promo.benefitType === 'package_price' ? (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-medium">
-                        <Tag className="w-3.5 h-3.5" />
-                        <span>
-                          Precio fijo de paquete: {formatCurrency(promo.packagePrice || 0)}
-                        </span>
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 font-medium">
-                        <Gift className="w-3.5 h-3.5" />
-                        <span>Artículos de regalo incluidos ($0.00)</span>
-                      </span>
-                    )}
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 font-medium">
+                      <Gift className="w-3.5 h-3.5" />
+                      <span>Artículos de regalo incluidos ($0.00)</span>
+                    </span>
 
                     {(promo.startDate || promo.endDate) && (
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 text-stone-600 dark:text-zinc-400 font-mono-tabular">
@@ -370,19 +335,18 @@ export function PromotionsView({ promotions, loading, products }: PromotionsView
                     )}
                   </div>
 
-                  {/* Package Items */}
-                  <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3 space-y-1.5">
-                    <p className="text-[11px] font-medium text-stone-500 dark:text-zinc-400">
-                      Contenido del paquete ({promo.items.length} regla{promo.items.length === 1 ? '' : 's'}):
-                    </p>
-                    <ul className="space-y-1">
-                      {promo.items.map((item, idx) => {
+                  {/* Package Items: Triggers & Gifts */}
+                  <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3 space-y-2.5">
+                    {(() => {
+                      const triggerList = promo.items.filter((it) => !it.isGift);
+                      const giftList = promo.items.filter((it) => it.isGift);
+                      const renderRuleRow = (item: PromotionItem, key: string) => {
                         const matchedProd = item.productId
                           ? productById.get(item.productId)
                           : undefined;
                         return (
                           <li
-                            key={`${promo.id}_item_${idx}`}
+                            key={key}
                             className="flex items-center justify-between gap-2 text-xs"
                           >
                             <div className="flex items-center gap-2 min-w-0">
@@ -405,8 +369,7 @@ export function PromotionsView({ promotions, loading, products }: PromotionsView
                                 <span className="inline-flex items-center gap-1.5 text-stone-800 dark:text-zinc-200 truncate">
                                   <Layers className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                                   <span>
-                                    Cualquier artículo de categoría:{' '}
-                                    <strong>{item.category}</strong>
+                                    Categoría: <strong>{item.category}</strong>
                                   </span>
                                 </span>
                               )}
@@ -419,17 +382,42 @@ export function PromotionsView({ promotions, loading, products }: PromotionsView
                               </span>
                             ) : (
                               <span className="text-[11px] text-stone-500 dark:text-zinc-400 shrink-0">
-                                {promo.benefitType === 'package_price'
-                                  ? 'Incluido en paquete'
-                                  : matchedProd
-                                    ? formatCurrency(matchedProd.price)
-                                    : 'Precio catálogo'}
+                                {matchedProd ? formatCurrency(matchedProd.price) : 'Disparador'}
                               </span>
                             )}
                           </li>
                         );
-                      })}
-                    </ul>
+                      };
+
+                      return (
+                        <>
+                          {triggerList.length > 0 && (
+                            <div className="space-y-1">
+                              <p className="text-[11px] font-semibold text-stone-600 dark:text-zinc-300">
+                                Producto(s) principal(es):
+                              </p>
+                              <ul className="space-y-1">
+                                {triggerList.map((it, idx) =>
+                                  renderRuleRow(it, `${promo.id}_trg_${idx}`)
+                                )}
+                              </ul>
+                            </div>
+                          )}
+                          {giftList.length > 0 && (
+                            <div className="space-y-1 pt-1.5 border-t border-stone-200/80 dark:border-zinc-800">
+                              <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                                Artículos de regalo incluidos ($0.00):
+                              </p>
+                              <ul className="space-y-1">
+                                {giftList.map((it, idx) =>
+                                  renderRuleRow(it, `${promo.id}_gft_${idx}`)
+                                )}
+                              </ul>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
@@ -514,20 +502,20 @@ function PromotionFormModal({
   const { profile, categories } = useAuth();
   const isEdit = Boolean(editingPromo);
 
+  const sortedProducts = useMemo(() => {
+    return [...products].sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
+  }, [products]);
+
   const [name, setName] = useState(editingPromo?.name || '');
   const [description, setDescription] = useState(editingPromo?.description || '');
-  const [benefitType, setBenefitType] = useState<PromotionBenefitType>(
-    editingPromo?.benefitType || 'gift_items'
-  );
-  const [packagePrice, setPackagePrice] = useState(
-    editingPromo?.packagePrice !== undefined ? String(editingPromo.packagePrice) : ''
-  );
   const [startDate, setStartDate] = useState(editingPromo?.startDate || '');
   const [endDate, setEndDate] = useState(editingPromo?.endDate || '');
   const [active, setActive] = useState(editingPromo ? editingPromo.active : true);
-  const [items, setItems] = useState<PromotionItem[]>(() => {
-    if (editingPromo && editingPromo.items.length > 0) {
-      return editingPromo.items.map((it) => ({ ...it }));
+
+  const [triggerItems, setTriggerItems] = useState<PromotionItem[]>(() => {
+    const existingTriggers = editingPromo?.items.filter((it) => !it.isGift) || [];
+    if (existingTriggers.length > 0) {
+      return existingTriggers.map((it) => ({ ...it, isGift: false }));
     }
     return [
       {
@@ -536,6 +524,29 @@ function PromotionFormModal({
         quantity: 1,
         isGift: false,
       },
+    ];
+  });
+
+  const [giftItems, setGiftItems] = useState<PromotionItem[]>(() => {
+    const existingGifts = editingPromo?.items.filter((it) => it.isGift) || [];
+    if (existingGifts.length > 0) {
+      return existingGifts.map((it) => ({ ...it, isGift: true }));
+    }
+    const defaultGiftProd = sortedProducts[0];
+    if (defaultGiftProd) {
+      return [
+        {
+          matchType: 'product',
+          productId: defaultGiftProd.id,
+          sku: defaultGiftProd.sku,
+          productName: defaultGiftProd.name,
+          category: defaultGiftProd.category,
+          quantity: 1,
+          isGift: true,
+        },
+      ];
+    }
+    return [
       {
         matchType: 'category',
         category: categories.find((c) => /tiara|accesorio/i.test(c)) || categories[0] || 'Accesorios',
@@ -544,39 +555,76 @@ function PromotionFormModal({
       },
     ];
   });
-  const [productQueries, setProductQueries] = useState<Record<number, string>>({});
+
+  const [triggerQueries, setTriggerQueries] = useState<Record<number, string>>({});
+  const [giftQueries, setGiftQueries] = useState<Record<number, string>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const sortedProducts = useMemo(() => {
-    return [...products].sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
-  }, [products]);
-
-  const updateItem = (idx: number, patch: Partial<PromotionItem>) => {
-    setItems((prev) =>
-      prev.map((it, i) => {
-        if (i !== idx) return it;
-        return { ...it, ...patch };
-      })
+  const updateTriggerItem = (idx: number, patch: Partial<PromotionItem>) => {
+    setTriggerItems((prev) =>
+      prev.map((it, i) => (i === idx ? { ...it, ...patch, isGift: false } : it))
     );
   };
 
-  const handleAddRule = () => {
-    if (items.length >= 30) return;
-    setItems((prev) => [
+  const updateGiftItem = (idx: number, patch: Partial<PromotionItem>) => {
+    setGiftItems((prev) =>
+      prev.map((it, i) => (i === idx ? { ...it, ...patch, isGift: true } : it))
+    );
+  };
+
+  const handleAddTrigger = () => {
+    if (triggerItems.length + giftItems.length >= 30) return;
+    setTriggerItems((prev) => [
       ...prev,
       {
-        matchType: 'category',
-        category: categories[0] || 'General',
+        matchType: sortedProducts.length > 0 ? 'product' : 'category',
+        ...(sortedProducts.length > 0
+          ? {
+              productId: sortedProducts[0].id,
+              sku: sortedProducts[0].sku,
+              productName: sortedProducts[0].name,
+              category: sortedProducts[0].category,
+            }
+          : { category: categories[0] || 'General' }),
         quantity: 1,
-        isGift: true,
+        isGift: false,
       },
     ]);
   };
 
-  const handleRemoveRule = (idx: number) => {
-    if (items.length <= 1) return;
-    setItems((prev) => prev.filter((_, i) => i !== idx));
+  const handleRemoveTrigger = (idx: number) => {
+    if (triggerItems.length <= 1) return;
+    setTriggerItems((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleAddGift = () => {
+    if (triggerItems.length + giftItems.length >= 30) return;
+    const defaultProd = sortedProducts[0];
+    setGiftItems((prev) => [
+      ...prev,
+      defaultProd
+        ? {
+            matchType: 'product',
+            productId: defaultProd.id,
+            sku: defaultProd.sku,
+            productName: defaultProd.name,
+            category: defaultProd.category,
+            quantity: 1,
+            isGift: true,
+          }
+        : {
+            matchType: 'category',
+            category: categories[0] || 'Accesorios',
+            quantity: 1,
+            isGift: true,
+          },
+    ]);
+  };
+
+  const handleRemoveGift = (idx: number) => {
+    if (giftItems.length <= 1) return;
+    setGiftItems((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -590,52 +638,58 @@ function PromotionFormModal({
       return;
     }
 
-    let parsedPackagePrice: number | undefined;
-    if (benefitType === 'package_price') {
-      const n = Number(packagePrice);
-      if (!Number.isFinite(n) || n < 0) {
-        setError('Ingresa un precio fijo de paquete válido.');
-        return;
-      }
-      parsedPackagePrice = Number(n.toFixed(2));
-    }
-
     if (startDate && endDate && endDate < startDate) {
       setError('La fecha de fin no puede ser anterior a la fecha de inicio.');
       return;
     }
 
-    if (items.length === 0) {
-      setError('Agrega al menos un artículo o categoría al paquete.');
+    if (triggerItems.length === 0) {
+      setError('Agrega al menos un producto principal (disparador) para activar la promoción.');
       return;
     }
 
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
+    if (giftItems.length === 0) {
+      setError('Agrega al menos un artículo de regalo incluido ($0.00).');
+      return;
+    }
+
+    for (let i = 0; i < triggerItems.length; i++) {
+      const it = triggerItems[i];
       if (it.matchType === 'product' && !it.productId) {
-        setError(`Selecciona un producto específico en la regla #${i + 1}.`);
+        setError(`Selecciona un producto específico en el producto principal #${i + 1}.`);
         return;
       }
       if (it.matchType === 'category' && !it.category) {
-        setError(`Selecciona una categoría en la regla #${i + 1}.`);
+        setError(`Selecciona una categoría en el producto principal #${i + 1}.`);
         return;
       }
     }
 
-    if (benefitType === 'gift_items' && !items.some((it) => it.isGift)) {
-      setError('Marca al menos un artículo como "Regalo ($0.00)" o cambia a "Precio fijo de paquete".');
-      return;
+    for (let i = 0; i < giftItems.length; i++) {
+      const it = giftItems[i];
+      if (it.matchType === 'product' && !it.productId) {
+        setError(`Selecciona un producto específico en el artículo de regalo #${i + 1}.`);
+        return;
+      }
+      if (it.matchType === 'category' && !it.category) {
+        setError(`Selecciona una categoría en el artículo de regalo #${i + 1}.`);
+        return;
+      }
     }
+
+    const combinedItems = [
+      ...triggerItems.map((it) => ({ ...it, isGift: false })),
+      ...giftItems.map((it) => ({ ...it, isGift: true })),
+    ];
 
     const payload: PromotionUpsertInput = {
       name: cleanName,
       description: truncateStr(description.trim(), FIELD_LIMITS.PROMO_DESC_MAX),
-      benefitType,
-      ...(parsedPackagePrice !== undefined ? { packagePrice: parsedPackagePrice } : {}),
+      benefitType: 'gift_items',
       ...(startDate ? { startDate } : {}),
       ...(endDate ? { endDate } : {}),
       active,
-      items: items.map((it) => ({
+      items: combinedItems.map((it) => ({
         matchType: it.matchType,
         ...(it.matchType === 'product'
           ? {
@@ -664,13 +718,189 @@ function PromotionFormModal({
         onSaved(`Promoción "${cleanName}" actualizada.`);
       } else {
         await promotionService.createPromotion(payload, actor);
-        onSaved(`Promoción "${cleanName}" creada y lista para usar.`);
+        onSaved(`Promoción "${cleanName}" creada y lista para detección automática.`);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo guardar la promoción.');
     } finally {
       setSaving(false);
     }
+  };
+
+  const renderRuleRow = ({
+    item,
+    idx,
+    query,
+    onQueryChange,
+    onUpdate,
+    onRemove,
+    canRemove,
+    isGiftBlock,
+  }: {
+    item: PromotionItem;
+    idx: number;
+    query: string;
+    onQueryChange: (q: string) => void;
+    onUpdate: (patch: Partial<PromotionItem>) => void;
+    onRemove: () => void;
+    canRemove: boolean;
+    isGiftBlock: boolean;
+  }) => {
+    const q = query.trim().toLowerCase();
+    const matchingProducts = q
+      ? sortedProducts
+          .filter(
+            (p) =>
+              p.name.toLowerCase().includes(q) ||
+              p.sku.toLowerCase().includes(q) ||
+              p.category.toLowerCase().includes(q)
+          )
+          .slice(0, 60)
+      : sortedProducts.slice(0, 60);
+
+    return (
+      <div
+        key={`${isGiftBlock ? 'gift' : 'trigger'}_${idx}`}
+        className={`rounded-lg border p-3 space-y-2 ${
+          isGiftBlock
+            ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/25'
+            : 'border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60'
+        }`}
+      >
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-start">
+          <div className="sm:col-span-3">
+            <label className="block text-[11px] text-stone-500 dark:text-zinc-400 mb-1">
+              Aplicar por
+            </label>
+            <select
+              value={item.matchType}
+              onChange={(e) => {
+                const nextType = e.target.value as 'product' | 'category';
+                if (nextType === 'category') {
+                  onUpdate({
+                    matchType: 'category',
+                    productId: undefined,
+                    sku: undefined,
+                    productName: undefined,
+                    category: item.category || categories[0] || 'General',
+                  });
+                } else {
+                  const firstProd = sortedProducts[0];
+                  onUpdate({
+                    matchType: 'product',
+                    productId: firstProd?.id,
+                    sku: firstProd?.sku,
+                    productName: firstProd?.name,
+                    category: firstProd?.category,
+                  });
+                }
+              }}
+              className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-stone-900 dark:text-zinc-100"
+            >
+              <option value="product">Producto específico</option>
+              <option value="category">Por categoría</option>
+            </select>
+          </div>
+
+          <div className="sm:col-span-7">
+            {item.matchType === 'category' ? (
+              <div>
+                <label className="block text-[11px] text-stone-500 dark:text-zinc-400 mb-1">
+                  Categoría
+                </label>
+                <select
+                  value={item.category || ''}
+                  onChange={(e) => onUpdate({ category: e.target.value })}
+                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-stone-900 dark:text-zinc-100"
+                >
+                  <option value="">Selecciona categoría...</option>
+                  {categories.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <label className="block text-[11px] text-stone-500 dark:text-zinc-400">
+                  Producto específico
+                </label>
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => onQueryChange(e.target.value)}
+                  placeholder="Filtrar por SKU o nombre..."
+                  className="w-full rounded-md border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] text-stone-900 dark:text-zinc-100"
+                />
+                <select
+                  value={item.productId || ''}
+                  onChange={(e) => {
+                    const prod = products.find((p) => p.id === e.target.value);
+                    onUpdate({
+                      productId: prod?.id,
+                      sku: prod?.sku,
+                      productName: prod?.name,
+                      category: prod?.category,
+                    });
+                  }}
+                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-stone-900 dark:text-zinc-100"
+                >
+                  <option value="">Selecciona producto...</option>
+                  {matchingProducts.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      [{p.sku}] {p.name} ({formatCurrency(p.price)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="block text-[11px] text-stone-500 dark:text-zinc-400 mb-1">
+              Cant.
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={item.quantity}
+              onChange={(e) =>
+                onUpdate({
+                  quantity: Math.max(1, Math.floor(Number(e.target.value) || 1)),
+                })
+              }
+              className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs font-mono-tabular text-stone-900 dark:text-zinc-100"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          {isGiftBlock ? (
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-300">
+              <Gift className="w-3.5 h-3.5" />
+              <span>Se agrega automáticamente a $0.00 (descuenta stock de sucursal)</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-stone-600 dark:text-zinc-400">
+              <Tag className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+              <span>Producto disparador (cobra precio normal de catálogo)</span>
+            </span>
+          )}
+
+          {canRemove && (
+            <button
+              type="button"
+              onClick={onRemove}
+              className="text-xs text-red-600 hover:text-red-700 dark:text-red-400 cursor-pointer shrink-0"
+            >
+              Quitar fila
+            </button>
+          )}
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -683,9 +913,14 @@ function PromotionFormModal({
         <div className="flex items-center justify-between px-6 py-4 border-b border-stone-200 dark:border-zinc-800">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-amber-700 dark:text-amber-400" />
-            <h2 className="text-base font-semibold text-stone-900 dark:text-zinc-100">
-              {isEdit ? 'Editar Promoción / Paquete' : 'Nueva Promoción / Paquete'}
-            </h2>
+            <div>
+              <h2 className="text-base font-semibold text-stone-900 dark:text-zinc-100">
+                {isEdit ? 'Editar Promoción Automática' : 'Nueva Promoción Automática'}
+              </h2>
+              <p className="text-[11px] text-stone-500 dark:text-zinc-400">
+                Modalidad: Artículos de regalo incluidos ($0.00) al detectar un producto principal en caja.
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -706,7 +941,7 @@ function PromotionFormModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5">
-                Nombre del paquete / promoción *
+                Nombre de la promoción *
               </label>
               <input
                 type="text"
@@ -728,54 +963,10 @@ function PromotionFormModal({
                 maxLength={FIELD_LIMITS.PROMO_DESC_MAX}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="Ej. Aplica en vestidos de XV años con ramo y tiara incluidos sin costo..."
+                placeholder="Ej. Al agregar cualquier vestido XV participante, se incluyen tiara y ramo sin costo..."
                 className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
               />
             </div>
-
-            <div>
-              <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5">
-                Tipo de beneficio
-              </label>
-              <select
-                value={benefitType}
-                onChange={(e) => setBenefitType(e.target.value as PromotionBenefitType)}
-                className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
-              >
-                <option value="gift_items">Artículos de regalo incluidos ($0.00)</option>
-                <option value="package_price">Precio fijo de paquete / combo ($)</option>
-              </select>
-            </div>
-
-            {benefitType === 'package_price' ? (
-              <div>
-                <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5">
-                  Precio fijo del paquete (MXN) *
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="0.01"
-                  required
-                  value={packagePrice}
-                  onChange={(e) => setPackagePrice(e.target.value)}
-                  placeholder="0.00"
-                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
-                />
-              </div>
-            ) : (
-              <div className="flex items-end pb-1.5">
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-stone-700 dark:text-zinc-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={active}
-                    onChange={(e) => setActive(e.target.checked)}
-                    className="rounded border-stone-300 dark:border-zinc-700 text-amber-700 focus:ring-amber-600/40"
-                  />
-                  <span>Promoción activa y disponible en POS / Apartados</span>
-                </label>
-              </div>
-            )}
 
             <div>
               <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5">
@@ -801,197 +992,91 @@ function PromotionFormModal({
               />
             </div>
 
-            {benefitType === 'package_price' && (
-              <div className="sm:col-span-2">
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-stone-700 dark:text-zinc-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={active}
-                    onChange={(e) => setActive(e.target.checked)}
-                    className="rounded border-stone-300 dark:border-zinc-700 text-amber-700 focus:ring-amber-600/40"
-                  />
-                  <span>Promoción activa y disponible en POS / Apartados</span>
-                </label>
-              </div>
-            )}
+            <div className="sm:col-span-2">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-stone-700 dark:text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={active}
+                  onChange={(e) => setActive(e.target.checked)}
+                  className="rounded border-stone-300 dark:border-zinc-700 text-amber-700 focus:ring-amber-600/40"
+                />
+                <span>Promoción activa (detección automática habilitada en POS y Apartados)</span>
+              </label>
+            </div>
           </div>
 
-          {/* Rules / Package Items */}
-          <div className="space-y-3 pt-2 border-t border-stone-200 dark:border-zinc-800">
-            <div className="flex items-center justify-between gap-3">
+          {/* Block 1: Principal / Trigger Products (isGift = false) */}
+          <div className="space-y-3 pt-3 border-t border-stone-200 dark:border-zinc-800">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-600 dark:text-zinc-400">
-                  Artículos / Categorías incluidos
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-700 dark:text-zinc-200">
+                  Bloque 1: Producto(s) Principal(es) (Disparadores)
                 </h3>
                 <p className="text-[11px] text-stone-500 dark:text-zinc-400">
-                  Define prendas específicas o categorías enteras (el cajero elegirá la prenda al aplicar el paquete).
+                  Al escanear o agregar cualquiera de estos productos o categorías, se activará esta promoción.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={handleAddRule}
+                onClick={handleAddTrigger}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Agregar fila</span>
+                <span>Agregar otro producto principal</span>
               </button>
             </div>
 
             <div className="space-y-2.5">
-              {items.map((item, idx) => {
-                const q = (productQueries[idx] || '').trim().toLowerCase();
-                const matchingProducts = q
-                  ? sortedProducts
-                      .filter(
-                        (p) =>
-                          p.name.toLowerCase().includes(q) ||
-                          p.sku.toLowerCase().includes(q) ||
-                          p.category.toLowerCase().includes(q)
-                      )
-                      .slice(0, 60)
-                  : sortedProducts.slice(0, 60);
+              {triggerItems.map((item, idx) =>
+                renderRuleRow({
+                  item,
+                  idx,
+                  query: triggerQueries[idx] || '',
+                  onQueryChange: (q) => setTriggerQueries((prev) => ({ ...prev, [idx]: q })),
+                  onUpdate: (patch) => updateTriggerItem(idx, patch),
+                  onRemove: () => handleRemoveTrigger(idx),
+                  canRemove: triggerItems.length > 1,
+                  isGiftBlock: false,
+                })
+              )}
+            </div>
+          </div>
 
-                return (
-                  <div
-                    key={idx}
-                    className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3 space-y-2.5"
-                  >
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
-                      <div className="sm:col-span-3">
-                        <label className="block text-[11px] text-stone-500 dark:text-zinc-400 mb-1">
-                          Tipo de regla
-                        </label>
-                        <select
-                          value={item.matchType}
-                          onChange={(e) => {
-                            const nextType = e.target.value as 'product' | 'category';
-                            if (nextType === 'category') {
-                              updateItem(idx, {
-                                matchType: 'category',
-                                productId: undefined,
-                                sku: undefined,
-                                productName: undefined,
-                                category: item.category || categories[0] || 'General',
-                              });
-                            } else {
-                              const firstProd = sortedProducts[0];
-                              updateItem(idx, {
-                                matchType: 'product',
-                                productId: firstProd?.id,
-                                sku: firstProd?.sku,
-                                productName: firstProd?.name,
-                                category: firstProd?.category,
-                              });
-                            }
-                          }}
-                          className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-stone-900 dark:text-zinc-100"
-                        >
-                          <option value="category">Por categoría</option>
-                          <option value="product">Producto específico</option>
-                        </select>
-                      </div>
+          {/* Block 2: Included Gift Items ($0.00) (isGift = true) */}
+          <div className="space-y-3 pt-3 border-t border-stone-200 dark:border-zinc-800">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                  <Gift className="w-3.5 h-3.5" />
+                  <span>Bloque 2: Artículos de Regalo Incluidos ($0.00)</span>
+                </h3>
+                <p className="text-[11px] text-stone-500 dark:text-zinc-400">
+                  Se agregarán automáticamente al carrito a $0.00 al llevar cualquiera de los productos principales.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleAddGift}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 cursor-pointer shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Agregar artículo de regalo</span>
+              </button>
+            </div>
 
-                      <div className="sm:col-span-7">
-                        {item.matchType === 'category' ? (
-                          <div>
-                            <label className="block text-[11px] text-stone-500 dark:text-zinc-400 mb-1">
-                              Categoría
-                            </label>
-                            <select
-                              value={item.category || ''}
-                              onChange={(e) => updateItem(idx, { category: e.target.value })}
-                              className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-stone-900 dark:text-zinc-100"
-                            >
-                              <option value="">Selecciona categoría...</option>
-                              {categories.map((c) => (
-                                <option key={c} value={c}>
-                                  {c}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        ) : (
-                          <div className="space-y-1">
-                            <label className="block text-[11px] text-stone-500 dark:text-zinc-400">
-                              Producto específico
-                            </label>
-                            <input
-                              type="text"
-                              value={productQueries[idx] || ''}
-                              onChange={(e) =>
-                                setProductQueries((prev) => ({ ...prev, [idx]: e.target.value }))
-                              }
-                              placeholder="Filtrar SKU o nombre..."
-                              className="w-full rounded-md border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] text-stone-900 dark:text-zinc-100"
-                            />
-                            <select
-                              value={item.productId || ''}
-                              onChange={(e) => {
-                                const prod = products.find((p) => p.id === e.target.value);
-                                updateItem(idx, {
-                                  productId: prod?.id,
-                                  sku: prod?.sku,
-                                  productName: prod?.name,
-                                  category: prod?.category,
-                                });
-                              }}
-                              className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-stone-900 dark:text-zinc-100"
-                            >
-                              <option value="">Selecciona producto...</option>
-                              {matchingProducts.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  [{p.sku}] {p.name} ({formatCurrency(p.price)})
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11px] text-stone-500 dark:text-zinc-400 mb-1">
-                          Cant.
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={100}
-                          value={item.quantity}
-                          onChange={(e) =>
-                            updateItem(idx, {
-                              quantity: Math.max(1, Math.floor(Number(e.target.value) || 1)),
-                            })
-                          }
-                          className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs font-mono-tabular text-stone-900 dark:text-zinc-100"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 pt-1">
-                      <label className="inline-flex items-center gap-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={item.isGift}
-                          onChange={(e) => updateItem(idx, { isGift: e.target.checked })}
-                          className="rounded border-stone-300 dark:border-zinc-700 text-emerald-700 focus:ring-emerald-600/40"
-                        />
-                        <Gift className="w-3.5 h-3.5" />
-                        <span>Incluir como regalo ($0.00 al cliente, descuenta stock)</span>
-                      </label>
-
-                      {items.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveRule(idx)}
-                          className="text-xs text-red-600 hover:text-red-700 dark:text-red-400 cursor-pointer"
-                        >
-                          Quitar fila
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="space-y-2.5">
+              {giftItems.map((item, idx) =>
+                renderRuleRow({
+                  item,
+                  idx,
+                  query: giftQueries[idx] || '',
+                  onQueryChange: (q) => setGiftQueries((prev) => ({ ...prev, [idx]: q })),
+                  onUpdate: (patch) => updateGiftItem(idx, patch),
+                  onRemove: () => handleRemoveGift(idx),
+                  canRemove: giftItems.length > 1,
+                  isGiftBlock: true,
+                })
+              )}
             </div>
           </div>
 

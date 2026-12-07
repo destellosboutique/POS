@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRightLeft,
   Ban,
   Banknote,
@@ -34,6 +35,7 @@ import { useAuth } from '../context/AuthContext';
 import { useHardware } from '../context/HardwareContext';
 import { useBarcodeScanner } from '../hooks/useBarcodeScanner';
 import { playScanErrorBeep, playScanSuccessBeep } from '../lib/sound';
+import { resolveAutoPromotionsForProduct } from '../lib/promotions';
 import {
   FIELD_LIMITS,
   type BranchId,
@@ -49,11 +51,6 @@ import {
 import { CashRegisterTab } from './CashRegisterTab';
 import { CustomerQuickModal } from './CustomerQuickModal';
 import { DatePickerInput, getLocalIsoDate } from './DatePickerInput';
-import {
-  PromotionSelectorModal,
-  type ResolvedPromotionItem,
-} from './PromotionSelectorModal';
-import { getPromotionValidityStatus } from './PromotionsView';
 import { ThermalTicketModal } from './ThermalTicketModal';
 
 function round2(value: number): number {
@@ -73,6 +70,13 @@ interface CartLine {
   quantity: number;
   isPromo?: boolean;
   promotionId?: string;
+}
+
+interface PromoNotice {
+  promotionId: string;
+  promotionName: string;
+  addedGifts: { name: string; quantity: number }[];
+  stockWarnings: string[];
 }
 
 function getCartLineKey(line: { product: Product; isPromo?: boolean }): string {
@@ -98,8 +102,8 @@ export function PosView({
   const [barcodeInput, setBarcodeInput] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [cart, setCart] = useState<CartLine[]>([]);
-  const [showPromoModal, setShowPromoModal] = useState(false);
-  const [appliedPromotion, setAppliedPromotion] = useState<Promotion | null>(null);
+  const [appliedPromoIds, setAppliedPromoIds] = useState<string[]>([]);
+  const [promoNotices, setPromoNotices] = useState<PromoNotice[]>([]);
 
   const [discountType, setDiscountType] = useState<DiscountType>('none');
   const [discountInput, setDiscountInput] = useState('');
@@ -302,11 +306,6 @@ export function PosView({
   const totalCartUnits = useMemo(
     () => cart.reduce((acc, line) => acc + line.quantity, 0),
     [cart]
-  );
-
-  const validPromotionsCount = useMemo(
-    () => promotions.filter((p) => getPromotionValidityStatus(p).isCurrentlyValid).length,
-    [promotions]
   );
 
   const existingQtyByProductId = useMemo(() => {
@@ -633,25 +632,37 @@ export function PosView({
   };
 
   const addProductToCart = (product: Product): boolean => {
+    const branchName = getBranchName(activeBranch);
     const avail = product.stock?.[activeBranch] ?? 0;
     if (avail <= 0) {
       showScanFeedback(
         'error',
-        `"${product.name}" no tiene existencias disponibles en ${getBranchName(activeBranch)}.`
+        `"${product.name}" no tiene existencias disponibles en ${branchName}.`
       );
       return false;
     }
 
-    const totalInCart = cart
-      .filter((c) => c.product.id === product.id)
-      .reduce((sum, c) => sum + c.quantity, 0);
+    const totalInCart = existingQtyByProductId.get(product.id) ?? 0;
     if (totalInCart >= avail) {
       showScanFeedback(
         'error',
-        `Stock máximo alcanzado para "${product.name}" (${avail} u. en ${getBranchName(activeBranch)}).`
+        `Stock máximo alcanzado para "${product.name}" (${avail} u. en ${branchName}).`
       );
       return false;
     }
+
+    const nextQtyMap = new Map(existingQtyByProductId);
+    nextQtyMap.set(product.id, totalInCart + 1);
+
+    const promoMatches = resolveAutoPromotionsForProduct({
+      triggerProduct: product,
+      promotions,
+      products,
+      activeBranch,
+      branchName,
+      currentQtyByProductId: nextQtyMap,
+      alreadyAppliedPromoIds: new Set(appliedPromoIds),
+    });
 
     const existingStd = cart.find((c) => c.product.id === product.id && !c.isPromo);
     setCart((prev) => {
@@ -659,22 +670,98 @@ export function PosView({
         .filter((c) => c.product.id === product.id)
         .reduce((sum, c) => sum + c.quantity, 0);
       if (currentTotal >= avail) return prev;
-      const idx = prev.findIndex((c) => c.product.id === product.id && !c.isPromo);
-      if (idx >= 0) {
-        const line = prev[idx];
-        const next = [...prev];
-        next[idx] = { ...line, product, quantity: line.quantity + 1 };
-        return next;
+
+      const next = [...prev];
+      const stdIdx = next.findIndex((c) => c.product.id === product.id && !c.isPromo);
+      if (stdIdx >= 0) {
+        next[stdIdx] = { ...next[stdIdx], product, quantity: next[stdIdx].quantity + 1 };
+      } else {
+        next.push({ product, quantity: 1, isPromo: false });
       }
-      return [...prev, { product, quantity: 1, isPromo: false }];
+
+      for (const match of promoMatches) {
+        for (const gift of match.addedGifts) {
+          const giftAvail = gift.product.stock?.[activeBranch] ?? 0;
+          const usedForGift = next
+            .filter((l) => l.product.id === gift.product.id)
+            .reduce((sum, l) => sum + l.quantity, 0);
+          const remaining = Math.max(0, giftAvail - usedForGift);
+          const qtyToInsert = Math.min(gift.quantity, remaining);
+          if (qtyToInsert <= 0) continue;
+
+          const existingGiftIdx = next.findIndex(
+            (l) => l.product.id === gift.product.id && Boolean(l.isPromo)
+          );
+          if (existingGiftIdx >= 0) {
+            next[existingGiftIdx] = {
+              ...next[existingGiftIdx],
+              product: gift.product,
+              quantity: next[existingGiftIdx].quantity + qtyToInsert,
+              promotionId: match.promotion.id,
+            };
+          } else {
+            next.push({
+              product: gift.product,
+              quantity: qtyToInsert,
+              isPromo: true,
+              promotionId: match.promotion.id,
+            });
+          }
+        }
+      }
+
+      return next;
     });
 
-    showScanFeedback(
-      'success',
-      existingStd
-        ? `+1 ${product.name} agregado al carrito.`
-        : `"${product.name}" agregado al carrito.`
-    );
+    if (promoMatches.length > 0) {
+      setAppliedPromoIds((prev) => {
+        const nextSet = new Set(prev);
+        for (const m of promoMatches) nextSet.add(m.promotion.id);
+        return Array.from(nextSet);
+      });
+
+      const newNotices: PromoNotice[] = promoMatches.map((m) => ({
+        promotionId: m.promotion.id,
+        promotionName: m.promotion.name,
+        addedGifts: m.addedGifts.map((g) => ({ name: g.product.name, quantity: g.quantity })),
+        stockWarnings: m.stockWarnings,
+      }));
+
+      setPromoNotices((prev) => {
+        const incomingIds = new Set(newNotices.map((n) => n.promotionId));
+        return [...prev.filter((n) => !incomingIds.has(n.promotionId)), ...newNotices];
+      });
+
+      const primaryNotice = newNotices[0];
+      const promoNames = newNotices.map((n) => n.promotionName).join(', ');
+      const totalGiftsAdded = newNotices.reduce(
+        (sum, n) => sum + n.addedGifts.reduce((s, g) => s + g.quantity, 0),
+        0
+      );
+      const allWarnings = newNotices.flatMap((n) => n.stockWarnings);
+
+      if (totalGiftsAdded > 0) {
+        const warnSuffix =
+          allWarnings.length > 0 ? ` · Sin stock en ${branchName}: ${allWarnings.join(', ')}.` : '';
+        showScanFeedback(
+          'success',
+          `Promoción aplicada: ${promoNames} — Se agregaron los regalos incluidos al carrito.${warnSuffix}`
+        );
+      } else if (primaryNotice.stockWarnings.length > 0) {
+        showScanFeedback(
+          'error',
+          `Promoción detectada: ${promoNames} — Sin existencias en ${branchName} (${allWarnings.join(', ')}).`
+        );
+      }
+    } else {
+      showScanFeedback(
+        'success',
+        existingStd
+          ? `+1 ${product.name} agregado al carrito.`
+          : `"${product.name}" agregado al carrito.`
+      );
+    }
+
     return true;
   };
 
@@ -728,7 +815,6 @@ export function PosView({
       !completedSale &&
       !completedReturn &&
       !showQuickCustomerModal &&
-      !showPromoModal &&
       !cancelSaleTarget &&
       !scannedDetailProduct &&
       !isPrintingClosure,
@@ -804,58 +890,6 @@ export function PosView({
       };
       return next;
     });
-  };
-
-  const handleApplyPromotionPackage = ({
-    promotion,
-    resolvedItems,
-  }: {
-    promotion: Promotion;
-    resolvedItems: ResolvedPromotionItem[];
-  }) => {
-    setCart((prev) => {
-      const next = [...prev];
-      for (const item of resolvedItems) {
-        const existingIdx = next.findIndex(
-          (line) => line.product.id === item.product.id && Boolean(line.isPromo) === item.isGift
-        );
-        if (existingIdx >= 0) {
-          next[existingIdx] = {
-            ...next[existingIdx],
-            product: item.product,
-            quantity: next[existingIdx].quantity + item.quantity,
-            promotionId: promotion.id,
-          };
-        } else {
-          next.push({
-            product: item.product,
-            quantity: item.quantity,
-            isPromo: item.isGift,
-            promotionId: promotion.id,
-          });
-        }
-      }
-      return next;
-    });
-
-    setAppliedPromotion(promotion);
-    if (promotion.benefitType === 'package_price' && promotion.packagePrice !== undefined) {
-      const nonGiftRegularSum = round2(
-        resolvedItems
-          .filter((r) => !r.isGift)
-          .reduce((sum, r) => sum + r.product.price * r.quantity, 0)
-      );
-      const packageDiscount = Math.max(0, round2(nonGiftRegularSum - promotion.packagePrice));
-      if (packageDiscount > 0) {
-        const existingFixed =
-          discountType === 'fixed' ? Math.max(0, Number(discountInput) || 0) : 0;
-        setDiscountType('fixed');
-        setDiscountInput(String(round2(existingFixed + packageDiscount)));
-      }
-    }
-
-    setShowPromoModal(false);
-    showScanFeedback('success', `Paquete "${promotion.name}" agregado al carrito.`);
   };
 
   const total = Math.max(0, round2(subtotal - discountAmount));
@@ -1014,7 +1048,8 @@ export function PosView({
       );
 
       setCart([]);
-      setAppliedPromotion(null);
+      setAppliedPromoIds([]);
+      setPromoNotices([]);
       setDiscountType('none');
       setDiscountInput('');
       setCashReceivedInput('');
@@ -2261,19 +2296,6 @@ export function PosView({
                   >
                     Enfocar lector
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowPromoModal(true)}
-                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/30 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Gift className="w-3.5 h-3.5" />
-                    <span>Aplicar Promoción</span>
-                    {validPromotionsCount > 0 && (
-                      <span className="font-mono-tabular text-[11px] font-bold">
-                        ({validPromotionsCount})
-                      </span>
-                    )}
-                  </button>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-zinc-400">
@@ -2302,6 +2324,58 @@ export function PosView({
                     }`}
                   >
                     {scanMessage.text}
+                  </div>
+                )}
+
+                {promoNotices.length > 0 && (
+                  <div className="space-y-2">
+                    {promoNotices.map((notice) => (
+                      <div
+                        key={notice.promotionId}
+                        role="status"
+                        className="rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/45 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 flex items-start justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <Gift className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
+                          <div className="space-y-1 min-w-0">
+                            <p className="font-semibold">
+                              {notice.addedGifts.length > 0
+                                ? `Promoción aplicada: ${notice.promotionName} — Se agregaron los regalos incluidos al carrito`
+                                : `Promoción detectada: ${notice.promotionName}`}
+                            </p>
+                            {notice.addedGifts.length > 0 && (
+                              <p className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                                Regalos agregados ($0.00):{' '}
+                                {notice.addedGifts
+                                  .map((g) => `${g.quantity}× ${g.name}`)
+                                  .join(', ')}
+                              </p>
+                            )}
+                            {notice.stockWarnings.length > 0 && (
+                              <p className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  Sin stock suficiente en {getBranchName(activeBranch)}:{' '}
+                                  {notice.stockWarnings.join(', ')}
+                                </span>
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPromoNotices((prev) =>
+                              prev.filter((n) => n.promotionId !== notice.promotionId)
+                            )
+                          }
+                          className="p-0.5 text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-100 cursor-pointer shrink-0"
+                          aria-label="Cerrar aviso de promoción"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 )}
 
@@ -2486,7 +2560,8 @@ export function PosView({
                     type="button"
                     onClick={() => {
                       setCart([]);
-                      setAppliedPromotion(null);
+                      setAppliedPromoIds([]);
+                      setPromoNotices([]);
                     }}
                     className="text-xs text-stone-500 hover:text-red-600 dark:text-zinc-400 dark:hover:text-red-400 cursor-pointer shrink-0"
                   >
@@ -2495,20 +2570,33 @@ export function PosView({
                 )}
               </div>
 
-              {appliedPromotion && (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 text-xs">
-                  <div className="flex items-center gap-1.5 min-w-0 text-emerald-800 dark:text-emerald-300">
-                    <Gift className="w-3.5 h-3.5 shrink-0" />
-                    <span className="font-medium truncate">Paquete: {appliedPromotion.name}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setAppliedPromotion(null)}
-                    className="text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-200 cursor-pointer shrink-0"
-                    aria-label="Ocultar etiqueta de paquete"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
+              {promoNotices.length > 0 && (
+                <div className="space-y-1.5">
+                  {promoNotices.map((notice) => (
+                    <div
+                      key={`cart_${notice.promotionId}`}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0 text-emerald-800 dark:text-emerald-300">
+                        <Gift className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-medium truncate">
+                          Promo: {notice.promotionName}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPromoNotices((prev) =>
+                            prev.filter((n) => n.promotionId !== notice.promotionId)
+                          )
+                        }
+                        className="text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-200 cursor-pointer shrink-0"
+                        aria-label="Ocultar etiqueta de promoción"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               )}
 
@@ -3197,18 +3285,6 @@ export function PosView({
               `Cliente "${created.nombreCompleto}" registrado y vinculado a la venta.`
             );
           }}
-        />
-      )}
-
-      {showPromoModal && (
-        <PromotionSelectorModal
-          promotions={promotions}
-          products={products}
-          activeBranch={activeBranch}
-          branchName={getBranchName(activeBranch)}
-          existingQtyByProductId={existingQtyByProductId}
-          onApply={handleApplyPromotionPackage}
-          onClose={() => setShowPromoModal(false)}
         />
       )}
 

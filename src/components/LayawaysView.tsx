@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRightLeft,
   Banknote,
   Barcode,
@@ -29,6 +30,7 @@ import { useAuth } from '../context/AuthContext';
 import { useHardware } from '../context/HardwareContext';
 import { useBarcodeScanner } from '../hooks/useBarcodeScanner';
 import { playScanErrorBeep, playScanSuccessBeep } from '../lib/sound';
+import { resolveAutoPromotionsForProduct } from '../lib/promotions';
 import {
   FIELD_LIMITS,
   LAYAWAY_STATUS_LABELS,
@@ -42,11 +44,6 @@ import {
   type Promotion,
 } from '../types/boutique';
 import { CustomerQuickModal } from './CustomerQuickModal';
-import {
-  PromotionSelectorModal,
-  type ResolvedPromotionItem,
-} from './PromotionSelectorModal';
-import { getPromotionValidityStatus } from './PromotionsView';
 import { ThermalTicketModal } from './ThermalTicketModal';
 
 interface LayawaysViewProps {
@@ -590,8 +587,15 @@ function CreateLayawayModal({
   const [barcodeInput, setBarcodeInput] = useState('');
   const [productSearch, setProductSearch] = useState('');
   const [items, setItems] = useState<LayawayDraftLine[]>([]);
-  const [showPromoModal, setShowPromoModal] = useState(false);
-  const [appliedPromotion, setAppliedPromotion] = useState<Promotion | null>(null);
+  const [appliedPromoIds, setAppliedPromoIds] = useState<string[]>([]);
+  const [promoNotices, setPromoNotices] = useState<
+    {
+      promotionId: string;
+      promotionName: string;
+      addedGifts: { name: string; quantity: number }[];
+      stockWarnings: string[];
+    }[]
+  >([]);
 
   const [initialDepositInput, setInitialDepositInput] = useState('0');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Efectivo');
@@ -602,11 +606,6 @@ function CreateLayawayModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const barcodeRef = useRef<HTMLInputElement>(null);
-
-  const validPromotionsCount = useMemo(
-    () => promotions.filter((p) => getPromotionValidityStatus(p).isCurrentlyValid).length,
-    [promotions]
-  );
 
   const existingQtyByProductId = useMemo(() => {
     const map = new Map<string, number>();
@@ -653,34 +652,9 @@ function CreateLayawayModal({
     const lineTotals = items.map((line) =>
       line.isPromo ? 0 : Number((line.product.price * line.quantity).toFixed(2))
     );
-
-    if (
-      appliedPromotion &&
-      appliedPromotion.benefitType === 'package_price' &&
-      appliedPromotion.packagePrice !== undefined
-    ) {
-      const targetSum = Math.max(0, Number(appliedPromotion.packagePrice.toFixed(2)));
-      const promoPaidIndices = items
-        .map((it, idx) => (!it.isPromo && it.promotionId === appliedPromotion.id ? idx : -1))
-        .filter((idx) => idx >= 0);
-      const regularPaidSum = promoPaidIndices.reduce((sum, idx) => sum + lineTotals[idx], 0);
-      if (promoPaidIndices.length > 0 && regularPaidSum > targetSum) {
-        const ratio = targetSum / regularPaidSum;
-        for (const idx of promoPaidIndices) {
-          lineTotals[idx] = Number((lineTotals[idx] * ratio).toFixed(2));
-        }
-        const scaledSum = promoPaidIndices.reduce((sum, idx) => sum + lineTotals[idx], 0);
-        const diff = Number((targetSum - scaledSum).toFixed(2));
-        if (diff !== 0) {
-          const firstIdx = promoPaidIndices[0];
-          lineTotals[firstIdx] = Math.max(0, Number((lineTotals[firstIdx] + diff).toFixed(2)));
-        }
-      }
-    }
-
     const totalVal = Number(lineTotals.reduce((sum, v) => sum + v, 0).toFixed(2));
     return { lineTotals, total: totalVal };
-  }, [items, appliedPromotion]);
+  }, [items]);
 
   const total = layawayPricing.total;
 
@@ -700,56 +674,87 @@ function CreateLayawayModal({
       return false;
     }
 
+    const nextQtyMap = new Map(existingQtyByProductId);
+    nextQtyMap.set(product.id, totalSelected + 1);
+
+    const promoMatches = resolveAutoPromotionsForProduct({
+      triggerProduct: product,
+      promotions,
+      products,
+      activeBranch,
+      branchName,
+      currentQtyByProductId: nextQtyMap,
+      alreadyAppliedPromoIds: new Set(appliedPromoIds),
+    });
+
     setItems((prev) => {
       const currentTotal = prev
         .filter((l) => l.product.id === product.id)
         .reduce((sum, l) => sum + l.quantity, 0);
       if (currentTotal >= avail) return prev;
-      const idx = prev.findIndex((l) => l.product.id === product.id && !l.isPromo);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = { ...prev[idx], product, quantity: prev[idx].quantity + 1 };
-        return next;
-      }
-      return [...prev, { product, quantity: 1, isPromo: false }];
-    });
-    return true;
-  };
 
-  const handleApplyPromotionPackage = ({
-    promotion,
-    resolvedItems,
-  }: {
-    promotion: Promotion;
-    resolvedItems: ResolvedPromotionItem[];
-  }) => {
-    setError(null);
-    setItems((prev) => {
       const next = [...prev];
-      for (const item of resolvedItems) {
-        const existingIdx = next.findIndex(
-          (l) => l.product.id === item.product.id && Boolean(l.isPromo) === item.isGift
-        );
-        if (existingIdx >= 0) {
-          next[existingIdx] = {
-            ...next[existingIdx],
-            product: item.product,
-            quantity: next[existingIdx].quantity + item.quantity,
-            promotionId: promotion.id,
-          };
-        } else {
-          next.push({
-            product: item.product,
-            quantity: item.quantity,
-            isPromo: item.isGift,
-            promotionId: promotion.id,
-          });
+      const idx = next.findIndex((l) => l.product.id === product.id && !l.isPromo);
+      if (idx >= 0) {
+        next[idx] = { ...next[idx], product, quantity: next[idx].quantity + 1 };
+      } else {
+        next.push({ product, quantity: 1, isPromo: false });
+      }
+
+      for (const match of promoMatches) {
+        for (const gift of match.addedGifts) {
+          const giftAvail = gift.product.stock?.[activeBranch] ?? 0;
+          const usedForGift = next
+            .filter((l) => l.product.id === gift.product.id)
+            .reduce((sum, l) => sum + l.quantity, 0);
+          const remaining = Math.max(0, giftAvail - usedForGift);
+          const qtyToInsert = Math.min(gift.quantity, remaining);
+          if (qtyToInsert <= 0) continue;
+
+          const existingGiftIdx = next.findIndex(
+            (l) => l.product.id === gift.product.id && Boolean(l.isPromo)
+          );
+          if (existingGiftIdx >= 0) {
+            next[existingGiftIdx] = {
+              ...next[existingGiftIdx],
+              product: gift.product,
+              quantity: next[existingGiftIdx].quantity + qtyToInsert,
+              promotionId: match.promotion.id,
+            };
+          } else {
+            next.push({
+              product: gift.product,
+              quantity: qtyToInsert,
+              isPromo: true,
+              promotionId: match.promotion.id,
+            });
+          }
         }
       }
+
       return next;
     });
-    setAppliedPromotion(promotion);
-    setShowPromoModal(false);
+
+    if (promoMatches.length > 0) {
+      setAppliedPromoIds((prev) => {
+        const nextSet = new Set(prev);
+        for (const m of promoMatches) nextSet.add(m.promotion.id);
+        return Array.from(nextSet);
+      });
+
+      const newNotices = promoMatches.map((m) => ({
+        promotionId: m.promotion.id,
+        promotionName: m.promotion.name,
+        addedGifts: m.addedGifts.map((g) => ({ name: g.product.name, quantity: g.quantity })),
+        stockWarnings: m.stockWarnings,
+      }));
+      setPromoNotices((prev) => {
+        const incomingIds = new Set(newNotices.map((n) => n.promotionId));
+        return [...prev.filter((n) => !incomingIds.has(n.promotionId)), ...newNotices];
+      });
+    }
+
+    return true;
   };
 
   const processLayawayScan = (rawCode: string) => {
@@ -778,7 +783,7 @@ function CreateLayawayModal({
   };
 
   useBarcodeScanner({
-    enabled: hardware.globalScannerEnabled && !showQuickCustomerModal && !showPromoModal,
+    enabled: hardware.globalScannerEnabled && !showQuickCustomerModal,
     onScan: processLayawayScan,
   });
 
@@ -863,7 +868,6 @@ function CreateLayawayModal({
             isPromo: Boolean(l.isPromo),
             ...(l.promotionId ? { promotionId: l.promotionId } : {}),
           })),
-          ...(appliedPromotion ? { appliedPromotionId: appliedPromotion.id } : {}),
           initialDeposit: parsedDeposit,
           paymentMethod,
           cashReceived: parsedCashReceived,
@@ -998,24 +1002,9 @@ function CreateLayawayModal({
             {/* Step 2: Select Products */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
               <div className="lg:col-span-7 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-semibold text-stone-800 dark:text-zinc-200">
-                    2. Seleccionar prendas de {branchName} *
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setShowPromoModal(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/30 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 cursor-pointer"
-                  >
-                    <Gift className="w-3.5 h-3.5" />
-                    <span>Aplicar Promoción</span>
-                    {validPromotionsCount > 0 && (
-                      <span className="font-mono-tabular text-[11px] font-bold">
-                        ({validPromotionsCount})
-                      </span>
-                    )}
-                  </button>
-                </div>
+                <label className="block text-xs font-semibold text-stone-800 dark:text-zinc-200">
+                  2. Seleccionar prendas de {branchName} *
+                </label>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <div className="relative">
@@ -1098,22 +1087,43 @@ function CreateLayawayModal({
                     </span>
                   </div>
 
-                  {appliedPromotion && (
-                    <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-2.5 py-1.5 text-[11px]">
-                      <div className="flex items-center gap-1.5 min-w-0 text-emerald-800 dark:text-emerald-300">
-                        <Gift className="w-3.5 h-3.5 shrink-0" />
-                        <span className="font-medium truncate">
-                          Paquete: {appliedPromotion.name}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setAppliedPromotion(null)}
-                        className="text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 cursor-pointer shrink-0"
-                        aria-label="Quitar paquete"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                  {promoNotices.length > 0 && (
+                    <div className="space-y-1.5">
+                      {promoNotices.map((notice) => (
+                        <div
+                          key={notice.promotionId}
+                          className="rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/35 px-2.5 py-2 text-[11px] text-emerald-900 dark:text-emerald-200 flex items-start justify-between gap-2"
+                        >
+                          <div className="flex items-start gap-1.5 min-w-0">
+                            <Gift className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-700 dark:text-emerald-400" />
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="font-semibold">
+                                {notice.addedGifts.length > 0
+                                  ? `Promoción aplicada: ${notice.promotionName} — Regalos incluidos agregados`
+                                  : `Promoción detectada: ${notice.promotionName}`}
+                              </p>
+                              {notice.stockWarnings.length > 0 && (
+                                <p className="inline-flex items-center gap-1 text-amber-800 dark:text-amber-300">
+                                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                                  <span>Sin stock: {notice.stockWarnings.join(', ')}</span>
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPromoNotices((prev) =>
+                                prev.filter((n) => n.promotionId !== notice.promotionId)
+                              )
+                            }
+                            className="text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 cursor-pointer shrink-0"
+                            aria-label="Cerrar aviso"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   )}
 
@@ -1347,18 +1357,6 @@ function CreateLayawayModal({
             setShowQuickCustomerModal(false);
             setSelectedCustomerId(created.id);
           }}
-        />
-      )}
-
-      {showPromoModal && (
-        <PromotionSelectorModal
-          promotions={promotions}
-          products={products}
-          activeBranch={activeBranch}
-          branchName={branchName}
-          existingQtyByProductId={existingQtyByProductId}
-          onApply={handleApplyPromotionPackage}
-          onClose={() => setShowPromoModal(false)}
         />
       )}
     </>
