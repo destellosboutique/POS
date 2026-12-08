@@ -34,7 +34,7 @@ interface ExcelImportModalProps {
   onPrintBatchStickers?: (items: StickerBatchItem[]) => void;
 }
 
-const BATCH_CHUNK_SIZE = 400;
+const BATCH_CHUNK_SIZE = 250;
 
 export function ExcelImportModal({
   existingProducts,
@@ -73,6 +73,7 @@ export function ExcelImportModal({
   } | null>(null);
   const [completedSummary, setCompletedSummary] = useState<{
     insertedCount: number;
+    updatedCount: number;
     categoriesAdded: string[];
     sheetsCount: number;
     duplicateAdjustedCount: number;
@@ -225,7 +226,7 @@ export function ExcelImportModal({
 
     const itemsToInsert = importPlan.items;
     const totalItems = itemsToInsert.length;
-    const totalBatches = Math.ceil(totalItems / BATCH_CHUNK_SIZE);
+    const totalBatches = Math.max(1, Math.ceil(totalItems / BATCH_CHUNK_SIZE));
 
     setProgress({
       done: 0,
@@ -238,7 +239,7 @@ export function ExcelImportModal({
       const primaryName =
         branchList.find((b) => b.id === primaryBranchId)?.name || primaryBranchId;
       const summaryText = truncateStr(
-        `Importación Excel "${workbookData.fileName}": ${totalItems} producto(s) en ${selectedSheets.length} pestaña(s) (${selectedSheets.join(', ')}). Sucursal principal: ${primaryName}. Disponibles: ${importPlan.totals.disponiblesCount}, Otra sucursal: ${importPlan.totals.otraSucursalCount}, Stock 0: ${importPlan.totals.apartadoVendidoCount}, Omitidos: ${importPlan.totals.omitidosCount}.`,
+        `Importación Excel "${workbookData.fileName}": ${totalItems} fila(s) (${importPlan.totals.newSkusCount} SKUs nuevos, ${importPlan.totals.existingMatchCount} SKUs existentes con stock sumado) en ${selectedSheets.length} pestaña(s). Sucursal principal: ${primaryName}.`,
         FIELD_LIMITS.AUDIT_DESC_MAX
       );
 
@@ -259,27 +260,67 @@ export function ExcelImportModal({
         costoReferencia: item.row.costoReferencia,
       }));
 
-      const result = await inventoryService.bulkImportExcel(
-        {
-          fileName: workbookData.fileName,
-          selectedSheets,
-          existingCategories: categories,
-          categoriesToAdd,
-          primaryBranchId,
-          primaryBranchName: primaryName,
-          items: entries,
-          summaryText,
-        },
-        {
-          id: profile.id,
-          nombreCompleto: profile.nombreCompleto,
-          usuario: profile.usuario,
-          sucursalAsignada: profile.sucursalAsignada,
-        },
-        (p) => setProgress(p)
-      );
+      const actor = {
+        id: profile.id,
+        nombreCompleto: profile.nombreCompleto,
+        usuario: profile.usuario,
+        sucursalAsignada: profile.sucursalAsignada,
+      };
 
-      const importedBatchItems: StickerBatchItem[] = result.createdProducts.map((product) => {
+      let totalInserted = 0;
+      let totalUpdated = 0;
+      let processedDone = 0;
+      const allProcessedProducts: Product[] = [];
+      const categoriesAddedSet = new Set<string>();
+
+      for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
+        const start = batchIdx * BATCH_CHUNK_SIZE;
+        const chunkEntries = entries.slice(start, start + BATCH_CHUNK_SIZE);
+
+        setProgress({
+          done: processedDone,
+          total: totalItems,
+          currentBatch: batchIdx + 1,
+          totalBatches,
+        });
+
+        const batchResult = await inventoryService.bulkImportExcel(
+          {
+            fileName: workbookData.fileName,
+            selectedSheets,
+            existingCategories: categories,
+            categoriesToAdd: batchIdx === 0 ? categoriesToAdd : [],
+            primaryBranchId,
+            primaryBranchName: primaryName,
+            items: chunkEntries,
+            summaryText,
+            skipAuditLog: batchIdx < totalBatches - 1,
+          },
+          actor
+        );
+
+        totalInserted += Number(batchResult.insertedCount || 0);
+        totalUpdated += Number(batchResult.updatedCount || 0);
+        for (const cat of batchResult.categoriesAdded || []) {
+          categoriesAddedSet.add(cat);
+        }
+        if (Array.isArray(batchResult.createdProducts)) {
+          allProcessedProducts.push(...batchResult.createdProducts);
+        }
+        if (Array.isArray(batchResult.updatedProducts)) {
+          allProcessedProducts.push(...batchResult.updatedProducts);
+        }
+
+        processedDone += chunkEntries.length;
+        setProgress({
+          done: processedDone,
+          total: totalItems,
+          currentBatch: batchIdx + 1,
+          totalBatches,
+        });
+      }
+
+      const importedBatchItems: StickerBatchItem[] = allProcessedProducts.map((product) => {
         const totalUnitsStock = Object.values(product.stock || {}).reduce(
           (acc, q) => acc + (q || 0),
           0
@@ -291,14 +332,15 @@ export function ExcelImportModal({
       });
 
       setCompletedSummary({
-        insertedCount: result.insertedCount,
-        categoriesAdded: result.categoriesAdded,
+        insertedCount: totalInserted,
+        updatedCount: totalUpdated,
+        categoriesAdded: Array.from(categoriesAddedSet),
         sheetsCount: selectedSheets.length,
         duplicateAdjustedCount: importPlan.duplicateAdjustments.length,
         importedBatchItems,
       });
       onImported(
-        `Importación completada: ${result.insertedCount} producto(s) agregados desde "${workbookData.fileName}".`
+        `Importación completada: ${totalInserted} SKU(s) nuevos y ${totalUpdated} SKU(s) existentes actualizados desde "${workbookData.fileName}".`
       );
     } catch (err) {
       setImportError(
@@ -376,15 +418,19 @@ export function ExcelImportModal({
                   Importación masiva finalizada
                 </h3>
                 <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
-                  Se guardaron{' '}
+                  Se agregaron{' '}
                   <span className="font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100">
                     {completedSummary.insertedCount}
                   </span>{' '}
-                  productos desde{' '}
+                  SKU(s) nuevos y se actualizó/sumó stock en{' '}
+                  <span className="font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100">
+                    {completedSummary.updatedCount}
+                  </span>{' '}
+                  SKU(s) existentes desde{' '}
                   <span className="font-mono-tabular font-semibold">
                     {completedSummary.sheetsCount}
                   </span>{' '}
-                  pestaña(s) y se registró el movimiento en la Bitácora de Auditoría.
+                  pestaña(s) (conservando intacto el catálogo previo).
                 </p>
                 {completedSummary.categoriesAdded.length > 0 && (
                   <p className="text-xs text-stone-500 dark:text-zinc-400 mt-2">
@@ -965,7 +1011,7 @@ export function ExcelImportModal({
                 <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-950 p-4 space-y-2">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-stone-900 dark:text-zinc-100">
-                      Guardando lote {progress.currentBatch} de {progress.totalBatches} en Cloud Firestore...
+                      Importando lote {progress.currentBatch} de {progress.totalBatches}...
                     </span>
                     <span className="font-mono-tabular text-stone-600 dark:text-zinc-300">
                       {progress.done} / {progress.total} ({progressPct}%)
@@ -988,7 +1034,7 @@ export function ExcelImportModal({
           <div className="px-6 py-4 border-t border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 flex flex-wrap items-center justify-between gap-3 shrink-0">
             <p className="text-xs text-stone-500 dark:text-zinc-400">
               {workbookData && importPlan
-                ? `Se insertarán ${importPlan.totals.toInsertCount} documento(s) en lotes de 400.`
+                ? `Lotes de ${BATCH_CHUNK_SIZE}: ${importPlan.totals.newSkusCount} SKU(s) nuevo(s) y ${importPlan.totals.existingMatchCount} existente(s) (suma existencias sin borrar catálogo).`
                 : 'Formato compatible: .xlsx / .xls'}
             </p>
 

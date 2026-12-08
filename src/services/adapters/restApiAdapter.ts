@@ -16,6 +16,7 @@ import type {
   UserProfile,
 } from '../../types/boutique';
 import type {
+  AuditLogsQuery,
   AuthSessionResult,
   BulkExcelImportResult,
   IAuthService,
@@ -26,6 +27,7 @@ import type {
   ILogService,
   IPromotionService,
   ISalesService,
+  PaginatedAuditLogsResult,
   Unsubscribe,
 } from '../types';
 
@@ -197,7 +199,62 @@ const logService: ILogService = {
   subscribeLogs(limitCount, onData, onError) {
     return createPollingSubscription(
       ['audit_logs'],
-      () => apiRequest<AuditLog[]>(`/logs?limit=${encodeURIComponent(String(limitCount))}`),
+      async () => {
+        const res = await apiRequest<AuditLog[] | PaginatedAuditLogsResult>(
+          `/audit-logs?page=1&limit=${encodeURIComponent(String(limitCount))}`
+        );
+        return Array.isArray(res) ? res : (res.items ?? []);
+      },
+      onData,
+      onError
+    );
+  },
+
+  subscribePaginatedLogs(options: AuditLogsQuery, onData, onError) {
+    const params = new URLSearchParams();
+    const page = Math.max(1, Math.floor(Number(options.page) || 1));
+    const limit = Math.min(200, Math.max(1, Math.floor(Number(options.limit) || 50)));
+    params.set('page', String(page));
+    params.set('limit', String(limit));
+    if (options.search?.trim()) params.set('search', options.search.trim());
+    if (options.user?.trim()) params.set('user', options.user.trim());
+    if (options.branchId && options.branchId !== 'all') {
+      params.set('branchId', options.branchId);
+    }
+    if (options.actionType && options.actionType !== 'all') {
+      params.set('actionType', options.actionType);
+    }
+    if (options.dateFrom?.trim()) params.set('dateFrom', options.dateFrom.trim());
+    if (options.dateTo?.trim()) params.set('dateTo', options.dateTo.trim());
+
+    const queryStr = params.toString();
+    return createPollingSubscription(
+      ['audit_logs'],
+      async () => {
+        const res = await apiRequest<AuditLog[] | PaginatedAuditLogsResult>(
+          `/audit-logs?${queryStr}`
+        );
+        if (Array.isArray(res)) {
+          const total = res.length;
+          const totalPages = Math.max(1, Math.ceil(total / limit));
+          const safePage = Math.min(page, totalPages);
+          const start = (safePage - 1) * limit;
+          return {
+            items: res.slice(start, start + limit),
+            total,
+            page: safePage,
+            limit,
+            totalPages,
+          };
+        }
+        return {
+          items: Array.isArray(res.items) ? res.items : [],
+          total: Number(res.total || 0),
+          page: Math.max(1, Number(res.page || page)),
+          limit: Math.max(1, Number(res.limit || limit)),
+          totalPages: Math.max(1, Number(res.totalPages || 1)),
+        };
+      },
       onData,
       onError
     );
@@ -429,6 +486,16 @@ const inventoryService: IInventoryService = {
       method: 'DELETE',
     });
     emitTopic('products');
+    emitTopic('audit_logs');
+  },
+
+  async setProductActive(productId, active, actor, branchId, branchName) {
+    await apiRequest<Product>(`/products/${encodeURIComponent(productId)}/active`, {
+      method: 'PATCH',
+      body: JSON.stringify({ active, actor, branchId, branchName }),
+    });
+    emitTopic('products');
+    emitTopic('audit_logs');
   },
 
   async adjustStock(input, actor) {
@@ -445,17 +512,71 @@ const inventoryService: IInventoryService = {
   },
 
   async bulkImportExcel(input, actor, onProgress) {
+    const CHUNK_SIZE = 250;
     const total = input.items.length;
-    onProgress?.({ done: 0, total, currentBatch: 1, totalBatches: 1 });
-    const result = await apiRequest<BulkExcelImportResult>('/products/bulk', {
-      method: 'POST',
-      body: JSON.stringify({ ...input, actor }),
-    });
-    onProgress?.({ done: total, total, currentBatch: 1, totalBatches: 1 });
+    const totalBatches = Math.max(1, Math.ceil(total / CHUNK_SIZE));
+
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let done = 0;
+    const createdProducts: Product[] = [];
+    const updatedProducts: Product[] = [];
+    const categoriesAddedSet = new Set<string>();
+
+    for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
+      const start = batchIdx * CHUNK_SIZE;
+      const chunk = input.items.slice(start, start + CHUNK_SIZE);
+
+      onProgress?.({
+        done,
+        total,
+        currentBatch: batchIdx + 1,
+        totalBatches,
+      });
+
+      const batchRes = await apiRequest<BulkExcelImportResult>('/products/bulk', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...input,
+          categoriesToAdd: batchIdx === 0 ? input.categoriesToAdd : [],
+          items: chunk,
+          skipAuditLog:
+            input.skipAuditLog !== undefined
+              ? input.skipAuditLog
+              : batchIdx < totalBatches - 1,
+          actor,
+        }),
+      });
+
+      insertedCount += Number(batchRes.insertedCount || 0);
+      updatedCount += Number(batchRes.updatedCount || 0);
+      for (const c of batchRes.categoriesAdded || []) categoriesAddedSet.add(c);
+      if (Array.isArray(batchRes.createdProducts)) {
+        createdProducts.push(...batchRes.createdProducts);
+      }
+      if (Array.isArray(batchRes.updatedProducts)) {
+        updatedProducts.push(...batchRes.updatedProducts);
+      }
+
+      done += chunk.length;
+      onProgress?.({
+        done,
+        total,
+        currentBatch: batchIdx + 1,
+        totalBatches,
+      });
+    }
+
     emitTopic('products');
     emitTopic('categories');
     emitTopic('audit_logs');
-    return result;
+    return {
+      insertedCount,
+      updatedCount,
+      categoriesAdded: Array.from(categoriesAddedSet),
+      createdProducts,
+      updatedProducts,
+    };
   },
 
   async clearAllProducts(actor, onProgress) {

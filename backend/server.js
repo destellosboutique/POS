@@ -177,6 +177,7 @@ function mapProductRow(row, stockMap = {}) {
     color: row.color,
     price: Number(row.price || 0),
     stock: stockMap,
+    active: row.active === undefined || row.active === null ? true : Boolean(row.active),
     createdByUid: row.created_by_uid || 'system',
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
@@ -629,20 +630,34 @@ async function loadProductsWithStock(executor, whereClause = '', params = []) {
   return prodRows.map((row) => mapProductRow(row, stockByProd.get(row.id) || {}));
 }
 
-async function syncProductInventory(conn, productId, stockMap) {
-  const [branchRows] = await conn.query('SELECT id FROM branches');
-  const validBranches = new Set(branchRows.map((b) => b.id));
+async function syncProductInventory(conn, productId, stockMap, options = {}) {
+  let validBranches = options.validBranches;
+  if (!validBranches) {
+    const [branchRows] = await conn.query('SELECT id FROM branches');
+    validBranches = new Set(branchRows.map((b) => b.id));
+  }
+  const mode = options.mode === 'add' ? 'add' : 'set';
   const entries = Object.entries(stockMap && typeof stockMap === 'object' ? stockMap : {});
 
   for (const [branchId, rawQty] of entries) {
     if (!validBranches.has(branchId)) continue;
     const qty = Math.max(0, Math.floor(Number(rawQty) || 0));
-    await conn.query(
-      `INSERT INTO branch_inventory (product_id, branch_id, quantity)
-       VALUES (?, ?, ?)
-       ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), updated_at = CURRENT_TIMESTAMP(3)`,
-      [productId, branchId, qty]
-    );
+    if (mode === 'add') {
+      if (qty <= 0) continue;
+      await conn.query(
+        `INSERT INTO branch_inventory (product_id, branch_id, quantity)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity), updated_at = CURRENT_TIMESTAMP(3)`,
+        [productId, branchId, qty]
+      );
+    } else {
+      await conn.query(
+        `INSERT INTO branch_inventory (product_id, branch_id, quantity)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), updated_at = CURRENT_TIMESTAMP(3)`,
+        [productId, branchId, qty]
+      );
+    }
   }
 }
 
@@ -1463,8 +1478,9 @@ app.delete(
 app.get(
   '/api/products',
   requireAuth,
-  asyncHandler(async (_req, res) => {
-    const list = await loadProductsWithStock(pool);
+  asyncHandler(async (req, res) => {
+    const onlyActive = req.query.active === '1' || req.query.active === 'true';
+    const list = await loadProductsWithStock(pool, onlyActive ? 'WHERE active = 1' : '', []);
     res.json(list);
   })
 );
@@ -1589,11 +1605,18 @@ const bulkImportProductsHandler = asyncHandler(async (req, res) => {
     primaryBranchName = 'Sucursal 1',
     items = [],
     summaryText = '',
+    skipAuditLog = false,
   } = req.body || {};
   const actor = resolveActor(req, req.body?.actor);
 
   if (!Array.isArray(items) || items.length === 0) {
     throw new HttpError(400, 'No se recibieron productos para importar.');
+  }
+  if (items.length > 500) {
+    throw new HttpError(
+      400,
+      'El tamaño máximo por lote es de 500 productos. Envía lotes más pequeños.'
+    );
   }
 
   const result = await withTransaction(async (conn) => {
@@ -1612,10 +1635,18 @@ const bulkImportProductsHandler = asyncHandler(async (req, res) => {
     const [allCatRows] = await conn.query('SELECT id, name FROM categories');
     const catIdByName = new Map(allCatRows.map((c) => [c.name, c.id]));
 
+    const [branchRows] = await conn.query('SELECT id FROM branches');
+    const validBranches = new Set(branchRows.map((b) => b.id));
+
     const createdProducts = [];
+    const updatedProducts = [];
+    let insertedCount = 0;
+    let updatedCount = 0;
+
     for (const item of items) {
-      const prodId = generateId('prod');
       const cleanBarcode = truncateStr(item.barcodeSKU || item.sku, 64);
+      if (!cleanBarcode) continue;
+
       const cleanCategory = truncateStr(item.category || 'General', 64);
       const extraAttrs = {};
       if (item.codigoModelo) extraAttrs.codigoModelo = item.codigoModelo;
@@ -1625,12 +1656,61 @@ const bulkImportProductsHandler = asyncHandler(async (req, res) => {
       if (item.estatusOriginal) extraAttrs.estatusOriginal = item.estatusOriginal;
       if (item.costoReferencia !== undefined) extraAttrs.costoReferencia = item.costoReferencia;
 
+      const incomingStock = item.stock && typeof item.stock === 'object' ? item.stock : {};
+      const incomingUnitsTotal = Object.values(incomingStock).reduce(
+        (acc, v) => acc + Math.max(0, Math.floor(Number(v) || 0)),
+        0
+      );
+
+      // Nunca borrar ni sustituir catálogo existente: si el SKU ya existe, actualizar/sumar stock
+      const [existingRows] = await conn.query(
+        'SELECT * FROM products WHERE sku = ? OR barcode_sku = ? LIMIT 1 FOR UPDATE',
+        [cleanBarcode, cleanBarcode]
+      );
+
+      if (existingRows.length > 0) {
+        const existingProd = existingRows[0];
+        await syncProductInventory(conn, existingProd.id, incomingStock, {
+          mode: 'add',
+          validBranches,
+        });
+
+        if (incomingUnitsTotal > 0 && !Boolean(existingProd.active)) {
+          await conn.query(
+            'UPDATE products SET active = 1, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?',
+            [existingProd.id]
+          );
+        }
+
+        const [freshInv] = await conn.query(
+          'SELECT branch_id, quantity FROM branch_inventory WHERE product_id = ?',
+          [existingProd.id]
+        );
+        const freshStockMap = {};
+        for (const r of freshInv) {
+          freshStockMap[r.branch_id] = Number(r.quantity || 0);
+        }
+
+        updatedCount += 1;
+        updatedProducts.push(
+          mapProductRow(
+            {
+              ...existingProd,
+              active: incomingUnitsTotal > 0 ? 1 : existingProd.active,
+            },
+            freshStockMap
+          )
+        );
+        continue;
+      }
+
+      const prodId = generateId('prod');
       await conn.query(
         `INSERT INTO products (
           id, sku, barcode_sku, codigo_modelo, codigo_actual, name,
           category_id, category_name, size, color, marca, especificaciones,
-          estatus_original, costo_referencia, price, extra_attributes, created_by_uid
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          estatus_original, costo_referencia, price, extra_attributes, active, created_by_uid
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
         [
           prodId,
           cleanBarcode,
@@ -1652,8 +1732,12 @@ const bulkImportProductsHandler = asyncHandler(async (req, res) => {
         ]
       );
 
-      await syncProductInventory(conn, prodId, item.stock || {});
+      await syncProductInventory(conn, prodId, incomingStock, {
+        mode: 'set',
+        validBranches,
+      });
 
+      insertedCount += 1;
       createdProducts.push({
         id: prodId,
         sku: cleanBarcode,
@@ -1663,28 +1747,33 @@ const bulkImportProductsHandler = asyncHandler(async (req, res) => {
         size: truncateStr(item.size || 'Única', 32),
         color: truncateStr(item.color || '', 48),
         price: Number(item.price || 0),
-        stock: item.stock || {},
+        stock: incomingStock,
+        active: true,
         createdByUid: actor.id || 'system',
         ...extraAttrs,
       });
     }
 
-    await insertAuditLog(conn, {
-      userUid: actor.id,
-      userName: actor.nombreCompleto,
-      userUsuario: actor.usuario,
-      branchId: primaryBranchId,
-      branchName: primaryBranchName,
-      actionType: 'IMPORTACION_EXCEL',
-      description:
-        summaryText ||
-        `Importación masiva de Excel: ${createdProducts.length} producto(s) importado(s).`,
-    });
+    if (!skipAuditLog) {
+      await insertAuditLog(conn, {
+        userUid: actor.id,
+        userName: actor.nombreCompleto,
+        userUsuario: actor.usuario,
+        branchId: primaryBranchId,
+        branchName: primaryBranchName,
+        actionType: 'IMPORTACION_EXCEL',
+        description:
+          summaryText ||
+          `Importación masiva de Excel: ${insertedCount} SKU(s) nuevos y ${updatedCount} SKU(s) existentes actualizados.`,
+      });
+    }
 
     return {
-      insertedCount: createdProducts.length,
+      insertedCount,
+      updatedCount,
       categoriesAdded: categoriesToAdd,
       createdProducts,
+      updatedProducts,
     };
   });
 
@@ -1846,11 +1935,96 @@ app.post(
   })
 );
 
+app.patch(
+  '/api/products/:id/active',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
+    assertAdminUserRecord(
+      authUserRecord,
+      'Acceso denegado. Solo los administradores pueden archivar o reactivar productos.'
+    );
+
+    const productId = req.params.id;
+    const nextActive = Boolean(req.body?.active);
+    const branchId = req.body?.branchId || authUserRecord.sucursal_asignada || 'all';
+    const branchName = req.body?.branchName || 'Catálogo Maestro';
+    const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
+
+    const updatedProduct = await withTransaction(async (conn) => {
+      const [existing] = await conn.query(
+        'SELECT id, name, sku, active FROM products WHERE id = ? FOR UPDATE',
+        [productId]
+      );
+      if (existing.length === 0) {
+        throw new HttpError(404, 'Producto no encontrado.');
+      }
+      const prod = existing[0];
+
+      await conn.query(
+        'UPDATE products SET active = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?',
+        [nextActive ? 1 : 0, productId]
+      );
+
+      await insertAuditLog(conn, {
+        userUid: actor.id,
+        userName: actor.nombreCompleto,
+        userUsuario: actor.usuario,
+        branchId,
+        branchName,
+        actionType: nextActive ? 'REACTIVACION_PRODUCTO' : 'ARCHIVO_PRODUCTO',
+        description: nextActive
+          ? `Producto reactivado en catálogo: "${prod.name}" (SKU: ${prod.sku}).`
+          : `Producto archivado / descontinuado (soft-delete): "${prod.name}" (SKU: ${prod.sku}). Historial conservado.`,
+      });
+
+      const list = await loadProductsWithStock(conn, 'WHERE id = ?', [productId]);
+      return list[0];
+    });
+
+    res.json(updatedProduct);
+  })
+);
+
 app.delete(
   '/api/products/:id',
   requireAuth,
   asyncHandler(async (req, res) => {
-    await pool.query('DELETE FROM products WHERE id = ?', [req.params.id]);
+    const authUserRecord = await getAuthenticatedUserRecord(req);
+    assertAdminUserRecord(
+      authUserRecord,
+      'Acceso denegado. Solo los administradores pueden archivar productos del catálogo.'
+    );
+
+    const productId = req.params.id;
+    const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
+
+    await withTransaction(async (conn) => {
+      const [existing] = await conn.query(
+        'SELECT id, name, sku FROM products WHERE id = ? FOR UPDATE',
+        [productId]
+      );
+      if (existing.length === 0) {
+        throw new HttpError(404, 'Producto no encontrado.');
+      }
+      const prod = existing[0];
+
+      await conn.query(
+        'UPDATE products SET active = 0, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?',
+        [productId]
+      );
+
+      await insertAuditLog(conn, {
+        userUid: actor.id,
+        userName: actor.nombreCompleto,
+        userUsuario: actor.usuario,
+        branchId: authUserRecord.sucursal_asignada || 'all',
+        branchName: 'Catálogo Maestro',
+        actionType: 'ARCHIVO_PRODUCTO',
+        description: `Producto archivado / descontinuado: "${prod.name}" (SKU: ${prod.sku}). Historial conservado.`,
+      });
+    });
+
     res.status(204).end();
   })
 );
@@ -2016,7 +2190,7 @@ app.post(
       const placeholders = productIds.map(() => '?').join(',');
 
       const [prodRows] = await conn.query(
-        `SELECT id, sku, barcode_sku, name, category_name, marca, size, color
+        `SELECT id, sku, barcode_sku, name, category_name, marca, size, color, active
          FROM products WHERE id IN (${placeholders})`,
         productIds
       );
@@ -2041,6 +2215,12 @@ app.post(
         const prod = prodMap.get(pid);
         if (!prod) {
           throw new HttpError(404, `Uno de los productos auditados (${pid}) ya no existe en el catálogo.`);
+        }
+        if (prod.active !== undefined && !Boolean(prod.active)) {
+          throw new HttpError(
+            400,
+            `El producto "${prod.name}" está archivado/descontinuado y no puede incluirse en auditorías activas.`
+          );
         }
         const systemQty = Math.max(0, invMap.get(pid) ?? 0);
         const countedQty = dedupedCountedByProd.get(pid) ?? 0;
@@ -2510,7 +2690,7 @@ app.post(
         if (qty <= 0) throw new HttpError(400, 'Cantidad inválida en la venta.');
 
         const [prodRows] = await conn.query(
-          'SELECT id, sku, name, size, color, price FROM products WHERE id = ? FOR UPDATE',
+          'SELECT id, sku, name, size, color, price, active FROM products WHERE id = ? FOR UPDATE',
           [line.productId]
         );
         if (prodRows.length === 0) {
@@ -2520,6 +2700,12 @@ app.post(
           );
         }
         const prod = prodRows[0];
+        if (prod.active !== undefined && !Boolean(prod.active)) {
+          throw new HttpError(
+            409,
+            `El producto "${prod.name}" está archivado/descontinuado y no está disponible para venta.`
+          );
+        }
 
         const [invRows] = await conn.query(
           'SELECT quantity FROM branch_inventory WHERE product_id = ? AND branch_id = ? FOR UPDATE',
@@ -3336,7 +3522,7 @@ app.post(
         if (qty <= 0) throw new HttpError(400, 'Cantidad inválida en el apartado.');
 
         const [prodRows] = await conn.query(
-          'SELECT id, sku, name, size, color, price FROM products WHERE id = ? FOR UPDATE',
+          'SELECT id, sku, name, size, color, price, active FROM products WHERE id = ? FOR UPDATE',
           [line.productId]
         );
         if (prodRows.length === 0) {
@@ -3346,6 +3532,12 @@ app.post(
           );
         }
         const prod = prodRows[0];
+        if (prod.active !== undefined && !Boolean(prod.active)) {
+          throw new HttpError(
+            409,
+            `El producto "${prod.name}" está archivado/descontinuado y no está disponible para apartado.`
+          );
+        }
 
         const [invRows] = await conn.query(
           'SELECT quantity FROM branch_inventory WHERE product_id = ? AND branch_id = ? FOR UPDATE',
@@ -4248,12 +4440,92 @@ app.delete(
 // -----------------------------------------------------------------------------
 // 12. Bitácora de Auditoría (/api/logs y alias /api/audit-logs)
 // -----------------------------------------------------------------------------
+function escapeSqlLikePattern(value) {
+  return String(value).replace(/[!%_]/g, '!$&');
+}
+
 const getLogsHandler = asyncHandler(async (req, res) => {
-  const limitCount = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
-  const [rows] = await pool.query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?', [
-    limitCount,
-  ]);
-  res.json(rows.map(mapAuditLogRow));
+  const authUserRecord = await getAuthenticatedUserRecord(req);
+  assertAdminUserRecord(
+    authUserRecord,
+    'Acceso denegado. Solo los administradores pueden consultar la bitácora de auditoría.'
+  );
+
+  const rawPage = Number(req.query.page);
+  const rawLimit = Number(req.query.limit);
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(200, Math.max(1, Math.floor(rawLimit)))
+    : 50;
+  const requestedPage = Number.isFinite(rawPage)
+    ? Math.max(1, Math.floor(rawPage))
+    : 1;
+
+  const search = truncateStr(req.query.search ?? req.query.q ?? '', 120);
+  const userFilter = truncateStr(req.query.user ?? '', 64);
+  const branchIdFilter = truncateStr(req.query.branchId ?? '', 64);
+  const actionFilter = truncateStr(req.query.actionType ?? req.query.module ?? '', 48);
+  const dateFrom = truncateStr(req.query.dateFrom ?? '', 16);
+  const dateTo = truncateStr(req.query.dateTo ?? '', 16);
+
+  const conditions = [];
+  const params = [];
+
+  if (search) {
+    const likePattern = `%${escapeSqlLikePattern(search.toLowerCase())}%`;
+    conditions.push(
+      `(LOWER(description) LIKE ? ESCAPE '!' OR LOWER(user_name) LIKE ? ESCAPE '!' OR LOWER(user_usuario) LIKE ? ESCAPE '!' OR LOWER(action_type) LIKE ? ESCAPE '!' OR LOWER(branch_name) LIKE ? ESCAPE '!')`
+    );
+    params.push(likePattern, likePattern, likePattern, likePattern, likePattern);
+  }
+
+  if (userFilter && userFilter !== 'all') {
+    conditions.push('(user_usuario = ? OR user_uid = ?)');
+    params.push(userFilter, userFilter);
+  }
+
+  if (branchIdFilter && branchIdFilter !== 'all') {
+    conditions.push('branch_id = ?');
+    params.push(branchIdFilter);
+  }
+
+  if (actionFilter && actionFilter !== 'all') {
+    conditions.push('action_type = ?');
+    params.push(actionFilter);
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) {
+    conditions.push('created_at >= ?');
+    params.push(`${dateFrom} 00:00:00.000`);
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) {
+    conditions.push('created_at <= ?');
+    params.push(`${dateTo} 23:59:59.999`);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+  const [countRows] = await pool.query(
+    `SELECT COUNT(*) AS total FROM audit_logs ${whereClause}`,
+    params
+  );
+  const total = Number(countRows[0]?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * limit;
+
+  const [rows] = await pool.query(
+    `SELECT * FROM audit_logs ${whereClause} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+
+  res.json({
+    items: rows.map(mapAuditLogRow),
+    total,
+    page,
+    limit,
+    totalPages,
+  });
 });
 
 const postLogHandler = asyncHandler(async (req, res) => {
@@ -4637,6 +4909,30 @@ app.use((err, _req, res, _next) => {
   res.status(status).json({ error: message, message });
 });
 
+async function ensureProductsActiveColumn() {
+  try {
+    const [cols] = await pool.query(
+      `SELECT COUNT(*) AS cnt
+       FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'products' AND COLUMN_NAME = 'active'`
+    );
+    if (Number(cols[0]?.cnt || 0) === 0) {
+      await pool.query('ALTER TABLE products ADD COLUMN active TINYINT(1) NOT NULL DEFAULT 1');
+    }
+    const [idxs] = await pool.query(
+      `SELECT COUNT(*) AS cnt
+       FROM information_schema.STATISTICS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'products' AND INDEX_NAME = 'idx_products_active'`
+    );
+    if (Number(idxs[0]?.cnt || 0) === 0) {
+      await pool.query('ALTER TABLE products ADD INDEX idx_products_active (active)');
+    }
+  } catch (err) {
+    console.warn('[Schema Check] No se pudo verificar columna products.active:', err?.message || err);
+  }
+}
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Atelier Boutique REST API listening on http://0.0.0.0:${PORT}`);
+  void ensureProductsActiveColumn();
 });

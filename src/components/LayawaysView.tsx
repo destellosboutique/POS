@@ -721,9 +721,10 @@ function CreateLayawayModal({
   );
 
   const filteredProducts = useMemo(() => {
+    const activeOnly = products.filter((p) => p.active !== false);
     const q = productSearch.trim().toLowerCase();
-    if (!q) return products.slice(0, 40);
-    return products
+    if (!q) return activeOnly.slice(0, 40);
+    return activeOnly
       .filter(
         (p) =>
           p.name.toLowerCase().includes(q) ||
@@ -859,6 +860,11 @@ function CreateLayawayModal({
     if (!match) {
       playScanErrorBeep();
       setError(`Código "${clean}" no encontrado en el catálogo.`);
+      return;
+    }
+    if (match.active === false) {
+      playScanErrorBeep();
+      setError(`"${match.name}" está archivado / descontinuado y no puede apartarse.`);
       return;
     }
 

@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
   Barcode,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Edit3,
   FileSpreadsheet,
   MinusCircle,
@@ -10,7 +14,6 @@ import {
   PlusCircle,
   Printer,
   Search,
-  Trash2,
   X,
 } from 'lucide-react';
 import { inventoryService } from '../services/dataProvider';
@@ -34,6 +37,8 @@ import { BarcodeGraphic, generateNextBoutiqueSku } from './BarcodeGraphic';
 import { BarcodeModal, type StickerBatchItem } from './BarcodeModal';
 import { ExcelImportModal } from './ExcelImportModal';
 
+const INVENTORY_PAGE_SIZE = 50;
+
 interface InventoryViewProps {
   products: Product[];
   loading: boolean;
@@ -53,6 +58,8 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('Todas');
   const [brandFilter, setBrandFilter] = useState<string>('Todas');
+  const [showArchived, setShowArchived] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
   const [selectedLocalBranch, setSelectedLocalBranch] = useState<BranchId>(
     operatingScope !== 'general'
       ? operatingScope
@@ -65,16 +72,22 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
     }
   }, [profile?.rol, operatingScope]);
 
+  const archivedCount = useMemo(
+    () => products.filter((p) => p.active === false).length,
+    [products]
+  );
+
   const availableBrands = useMemo(() => {
     const brandSet = new Set<string>();
     for (const p of products) {
+      if (!showArchived && p.active === false) continue;
       const b = (p.marca || '').trim();
       if (b) brandSet.add(b);
     }
     return Array.from(brandSet).sort((a, b) =>
       a.localeCompare(b, 'es', { sensitivity: 'base' })
     );
-  }, [products]);
+  }, [products, showArchived]);
 
   useEffect(() => {
     if (categoryFilter !== 'Todas' && !categories.includes(categoryFilter)) {
@@ -103,13 +116,15 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
     mode: 'restock' | 'discard';
     product: Product;
   } | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<Product | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<Product | null>(null);
+  const [archivingBusy, setArchivingBusy] = useState(false);
 
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return products.filter((p) => {
+      if (!showArchived && p.active === false) return false;
       const matchesCat = categoryFilter === 'Todas' || p.category === categoryFilter;
       if (!matchesCat) return false;
       const matchesBrand = brandFilter === 'Todas' || (p.marca || '').trim() === brandFilter;
@@ -127,7 +142,20 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
         p.size.toLowerCase().includes(q)
       );
     });
-  }, [products, search, categoryFilter, brandFilter]);
+  }, [products, search, categoryFilter, brandFilter, showArchived]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search, categoryFilter, brandFilter, showArchived]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredProducts.length / INVENTORY_PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const pageStartIdx = (safePage - 1) * INVENTORY_PAGE_SIZE;
+  const pageEndIdx = Math.min(filteredProducts.length, pageStartIdx + INVENTORY_PAGE_SIZE);
+  const paginatedProducts = useMemo(
+    () => filteredProducts.slice(pageStartIdx, pageEndIdx),
+    [filteredProducts, pageStartIdx, pageEndIdx]
+  );
 
   if (!profile) return null;
 
@@ -158,7 +186,7 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
       !showProductModal &&
       !showExcelImportModal &&
       !stockModal &&
-      !deleteTarget &&
+      !archiveTarget &&
       !barcodeState,
     onScan: (rawCode) => {
       const code = rawCode.trim();
@@ -181,6 +209,9 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
       }
 
       playScanSuccessBeep();
+      if (match.active === false) {
+        setShowArchived(true);
+      }
       setCategoryFilter('Todas');
       setBrandFilter('Todas');
       setSearch(match.barcodeSKU || match.sku);
@@ -190,23 +221,45 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
       }, 3500);
       showToast(
         'success',
-        `Producto localizado: ${match.name} (${match.barcodeSKU || match.sku}).`
+        match.active === false
+          ? `Producto archivado localizado: ${match.name} (${match.barcodeSKU || match.sku}).`
+          : `Producto localizado: ${match.name} (${match.barcodeSKU || match.sku}).`
       );
     },
   });
 
-  const handleDeleteProduct = async () => {
-    if (!deleteTarget || !isAdmin) return;
-    const target = deleteTarget;
-    setDeleteTarget(null);
+  const handleToggleProductActive = async () => {
+    if (!archiveTarget || !isAdmin || archivingBusy) return;
+    const target = archiveTarget;
+    const nextActive = target.active === false;
+    setArchivingBusy(true);
     try {
-      await inventoryService.deleteProduct(target.id);
-      showToast('success', `Producto "${target.name}" eliminado del catálogo.`);
+      await inventoryService.setProductActive(
+        target.id,
+        nextActive,
+        {
+          id: profile.id,
+          nombreCompleto: profile.nombreCompleto,
+          usuario: profile.usuario,
+          sucursalAsignada: profile.sucursalAsignada,
+        },
+        activeBranch,
+        getBranchName(activeBranch)
+      );
+      setArchiveTarget(null);
+      showToast(
+        'success',
+        nextActive
+          ? `Producto "${target.name}" reactivado en el catálogo.`
+          : `Producto "${target.name}" archivado (descontinuado). Su historial se conserva intacto.`
+      );
     } catch (error) {
       showToast(
         'error',
-        error instanceof Error ? error.message : 'No se pudo eliminar el producto.'
+        error instanceof Error ? error.message : 'No se pudo actualizar el estatus del producto.'
       );
+    } finally {
+      setArchivingBusy(false);
     }
   };
 
@@ -323,6 +376,19 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
               ))}
             </select>
           </div>
+
+          <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-stone-700 dark:text-zinc-300 cursor-pointer select-none whitespace-nowrap shrink-0">
+            <input
+              type="checkbox"
+              checked={showArchived}
+              onChange={(e) => setShowArchived(e.target.checked)}
+              className="rounded border-stone-300 dark:border-zinc-700 text-amber-700 focus:ring-amber-600/40"
+            />
+            <span>
+              Mostrar descontinuados/archivados
+              {archivedCount > 0 ? ` (${archivedCount})` : ''}
+            </span>
+          </label>
         </div>
 
         <div className="flex items-center gap-1 p-1 rounded-lg bg-stone-100 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 overflow-x-auto">
@@ -432,16 +498,19 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80 text-sm">
-                {filteredProducts.map((product) => {
+                {paginatedProducts.map((product) => {
                   const localQty = product.stock?.[activeBranch] ?? 0;
                   const isHighlighted = highlightedProductId === product.id;
+                  const isArchived = product.active === false;
                   return (
                     <tr
                       key={product.id}
                       className={`transition-colors ${
                         isHighlighted
                           ? 'bg-amber-50/90 dark:bg-amber-950/35 ring-1 ring-inset ring-amber-400/70'
-                          : 'hover:bg-stone-50/80 dark:hover:bg-zinc-800/40'
+                          : isArchived
+                            ? 'bg-stone-50/80 dark:bg-zinc-950/50 opacity-75 hover:opacity-100'
+                            : 'hover:bg-stone-50/80 dark:hover:bg-zinc-800/40'
                       }`}
                     >
                       <td className="py-3 px-4 font-mono-tabular text-xs text-stone-600 dark:text-zinc-300 whitespace-nowrap">
@@ -453,8 +522,15 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
                         )}
                       </td>
                       <td className="py-3 px-4">
-                        <div className="font-medium text-stone-900 dark:text-zinc-100">
-                          {product.name}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium text-stone-900 dark:text-zinc-100">
+                            {product.name}
+                          </span>
+                          {isArchived && (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded border border-stone-300 dark:border-zinc-700 bg-stone-100 dark:bg-zinc-800 text-[10px] font-semibold uppercase tracking-wide text-stone-600 dark:text-zinc-300">
+                              Archivado
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-stone-500 dark:text-zinc-400 mt-0.5">
                           <span>{product.category}</span>
@@ -558,12 +634,34 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setDeleteTarget(product)}
-                                title="Eliminar producto"
-                                className="p-1.5 rounded-md text-stone-400 hover:text-red-600 hover:bg-red-50 dark:text-zinc-500 dark:hover:text-red-400 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
-                                aria-label={`Eliminar ${product.name}`}
+                                onClick={() => setArchiveTarget(product)}
+                                title={
+                                  isArchived
+                                    ? 'Reactivar producto en catálogo'
+                                    : 'Archivar / descontinuar producto'
+                                }
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                  isArchived
+                                    ? 'border-emerald-200 dark:border-emerald-900/60 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/50'
+                                    : 'border-stone-200 dark:border-zinc-700 text-stone-600 dark:text-zinc-300 hover:text-amber-800 hover:border-amber-300 hover:bg-amber-50 dark:hover:text-amber-300 dark:hover:bg-amber-950/40'
+                                }`}
+                                aria-label={
+                                  isArchived
+                                    ? `Reactivar ${product.name}`
+                                    : `Archivar ${product.name}`
+                                }
                               >
-                                <Trash2 className="w-4 h-4" />
+                                {isArchived ? (
+                                  <>
+                                    <ArchiveRestore className="w-3.5 h-3.5" />
+                                    <span>Reactivar</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Archive className="w-3.5 h-3.5" />
+                                    <span>Archivar</span>
+                                  </>
+                                )}
                               </button>
                             </>
                           )}
@@ -574,6 +672,44 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
                 })}
               </tbody>
             </table>
+          </div>
+
+          {/* Visual Pagination Bar */}
+          <div className="px-4 py-3 border-t border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <p className="text-stone-600 dark:text-zinc-400 font-mono-tabular">
+              Mostrando{' '}
+              <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                {pageStartIdx + 1}–{pageEndIdx}
+              </span>{' '}
+              de{' '}
+              <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                {filteredProducts.length.toLocaleString('es-MX')}
+              </span>{' '}
+              productos
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Anterior</span>
+              </button>
+              <span className="px-2 font-mono-tabular text-stone-700 dark:text-zinc-300">
+                Página {safePage} de {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                <span>Siguiente</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -634,7 +770,7 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
         />
       )}
 
-      {deleteTarget && (
+      {archiveTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 no-print"
           role="dialog"
@@ -642,25 +778,53 @@ export function InventoryView({ products, loading }: InventoryViewProps) {
         >
           <div className="w-full max-w-md rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-lg">
             <h3 className="text-base font-semibold text-stone-900 dark:text-zinc-100">
-              Eliminar producto
+              {archiveTarget.active === false
+                ? 'Reactivar producto en catálogo'
+                : 'Archivar / descontinuar producto'}
             </h3>
             <p className="mt-2 text-sm text-stone-600 dark:text-zinc-400">
-              ¿Estás seguro de eliminar <span className="font-medium text-stone-900 dark:text-zinc-100">{deleteTarget.name}</span> (SKU {deleteTarget.sku})? Esta acción es permanente.
+              {archiveTarget.active === false ? (
+                <>
+                  ¿Deseas reactivar{' '}
+                  <span className="font-medium text-stone-900 dark:text-zinc-100">
+                    {archiveTarget.name}
+                  </span>{' '}
+                  (SKU {archiveTarget.sku})? Volverá a aparecer disponible en Punto de Venta y Auditorías.
+                </>
+              ) : (
+                <>
+                  ¿Deseas archivar{' '}
+                  <span className="font-medium text-stone-900 dark:text-zinc-100">
+                    {archiveTarget.name}
+                  </span>{' '}
+                  (SKU {archiveTarget.sku})? Dejará de mostrarse en Punto de Venta y Auditorías, pero su historial de ventas, apartados y auditorías permanecerá intacto y podrás reactivarlo cuando lo necesites.
+                </>
+              )}
             </p>
             <div className="mt-6 flex justify-end gap-3">
               <button
                 type="button"
-                onClick={() => setDeleteTarget(null)}
-                className="px-4 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-sm font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 cursor-pointer"
+                disabled={archivingBusy}
+                onClick={() => setArchiveTarget(null)}
+                className="px-4 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-sm font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 type="button"
-                onClick={handleDeleteProduct}
-                className="px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 text-sm font-medium cursor-pointer"
+                disabled={archivingBusy}
+                onClick={() => void handleToggleProductActive()}
+                className={`px-4 py-2 rounded-lg text-white text-sm font-medium disabled:opacity-50 cursor-pointer ${
+                  archiveTarget.active === false
+                    ? 'bg-emerald-700 hover:bg-emerald-800'
+                    : 'bg-amber-700 hover:bg-amber-800'
+                }`}
               >
-                Eliminar
+                {archivingBusy
+                  ? 'Procesando...'
+                  : archiveTarget.active === false
+                    ? 'Sí, reactivar'
+                    : 'Sí, archivar'}
               </button>
             </div>
           </div>

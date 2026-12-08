@@ -22,6 +22,7 @@ import {
   formatCashShiftFolio,
   formatConsecutiveFolio,
   formatCurrency,
+  formatDateInputValue,
   formatInventoryAuditFolio,
   formatLayawayFolio,
   formatSaleReturnFolio,
@@ -110,6 +111,82 @@ const logService: ILogService = {
       q,
       (snap) => {
         onData(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) })));
+      },
+      (err) => {
+        if (onError) {
+          onError(err);
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, 'audit_logs');
+      }
+    );
+  },
+
+  subscribePaginatedLogs(options, onData, onError) {
+    const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+    const pageLimit = Math.min(200, Math.max(1, Math.floor(Number(options.limit) || 50)));
+    const q = query(
+      collection(db, 'audit_logs'),
+      orderBy('createdAt', 'desc'),
+      limit(1000)
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const allLogs = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<AuditLog, 'id'>),
+        }));
+        const searchTerm = options.search?.trim().toLowerCase() || '';
+        const userFilter = options.user?.trim() || '';
+        const branchFilter = options.branchId || 'all';
+        const actionFilter = options.actionType || 'all';
+        const dateFrom = options.dateFrom?.trim() || '';
+        const dateTo = options.dateTo?.trim() || '';
+
+        const filtered = allLogs.filter((log) => {
+          if (userFilter && userFilter !== 'all') {
+            const matchesUser =
+              log.userUsuario === userFilter ||
+              log.userEmail === userFilter ||
+              log.userUid === userFilter;
+            if (!matchesUser) return false;
+          }
+          if (branchFilter !== 'all' && log.branchId !== branchFilter) return false;
+          if (actionFilter !== 'all' && log.actionType !== actionFilter) return false;
+          if (dateFrom || dateTo) {
+            const logDate = formatDateInputValue(log.createdAt);
+            if (!logDate) return false;
+            if (dateFrom && logDate < dateFrom) return false;
+            if (dateTo && logDate > dateTo) return false;
+          }
+          if (searchTerm) {
+            const haystack = [
+              log.description,
+              log.userName,
+              log.userUsuario,
+              log.actionType,
+              log.branchName,
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase();
+            if (!haystack.includes(searchTerm)) return false;
+          }
+          return true;
+        });
+
+        const total = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(total / pageLimit));
+        const page = Math.min(requestedPage, totalPages);
+        const start = (page - 1) * pageLimit;
+        onData({
+          items: filtered.slice(start, start + pageLimit),
+          total,
+          page,
+          limit: pageLimit,
+          totalPages,
+        });
       },
       (err) => {
         if (onError) {
@@ -583,6 +660,7 @@ const inventoryService: IInventoryService = {
       ...(cleanMarca ? { marca: cleanMarca } : {}),
       price: input.price,
       stock: input.stock,
+      active: true,
       createdByUid: actor.id,
     };
 
@@ -599,6 +677,7 @@ const inventoryService: IInventoryService = {
         marca: cleanMarca,
         price: input.price,
         stock: input.stock,
+        active: true,
         createdByUid: actor.id,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -659,9 +738,42 @@ const inventoryService: IInventoryService = {
 
   async deleteProduct(productId) {
     try {
-      await deleteDoc(doc(db, 'products', productId));
+      await updateDoc(doc(db, 'products', productId), {
+        active: false,
+        updatedAt: serverTimestamp(),
+      });
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `products/${productId}`);
+      handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
+    }
+  },
+
+  async setProductActive(productId, active, actor, branchId, branchName) {
+    const prodRef = doc(db, 'products', productId);
+    try {
+      const snap = await getDoc(prodRef);
+      const data = snap.exists() ? (snap.data() as Partial<Product>) : null;
+      const batch = writeBatch(db);
+      batch.update(prodRef, {
+        active,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(
+        doc(db, 'audit_logs', generateId('log')),
+        buildFirestoreAuditDoc({
+          userUid: actor.id,
+          userName: actor.nombreCompleto,
+          userUsuario: actor.usuario,
+          branchId,
+          branchName,
+          actionType: active ? 'REACTIVACION_PRODUCTO' : 'ARCHIVO_PRODUCTO',
+          description: active
+            ? `Producto reactivado en catálogo: "${data?.name || productId}" (SKU: ${data?.sku || '—'}).`
+            : `Producto archivado / descontinuado (soft-delete): "${data?.name || productId}" (SKU: ${data?.sku || '—'}).`,
+        })
+      );
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
     }
   },
 
@@ -729,9 +841,9 @@ const inventoryService: IInventoryService = {
   },
 
   async bulkImportExcel(input, actor, onProgress) {
-    const BATCH_CHUNK_SIZE = 400;
+    const BATCH_CHUNK_SIZE = 250;
     const totalItems = input.items.length;
-    const totalBatches = Math.ceil(totalItems / BATCH_CHUNK_SIZE);
+    const totalBatches = Math.max(1, Math.ceil(totalItems / BATCH_CHUNK_SIZE));
 
     try {
       const mergedCategories = [...input.existingCategories, ...input.categoriesToAdd].slice(
@@ -748,15 +860,26 @@ const inventoryService: IInventoryService = {
         await catBatch.commit();
       }
 
+      const existingSnap = await getDocs(query(collection(db, 'products'), limit(5000)));
+      const existingBySku = new Map<string, Product>();
+      for (const d of existingSnap.docs) {
+        const prod = { id: d.id, ...(d.data() as Omit<Product, 'id'>) };
+        if (prod.sku) existingBySku.set(prod.sku.trim().toLowerCase(), prod);
+        if (prod.barcodeSKU) existingBySku.set(prod.barcodeSKU.trim().toLowerCase(), prod);
+      }
+
+      let processedCount = 0;
       let insertedCount = 0;
+      let updatedCount = 0;
       const createdProducts: Product[] = [];
+      const updatedProducts: Product[] = [];
 
       for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
         const start = batchIdx * BATCH_CHUNK_SIZE;
         const chunk = input.items.slice(start, start + BATCH_CHUNK_SIZE);
 
         onProgress?.({
-          done: insertedCount,
+          done: processedCount,
           total: totalItems,
           currentBatch: batchIdx + 1,
           totalBatches,
@@ -765,18 +888,50 @@ const inventoryService: IInventoryService = {
         const batch = writeBatch(db);
 
         for (const item of chunk) {
+          const cleanSku = (item.barcodeSKU || item.sku || '').trim();
+          if (!cleanSku) continue;
+          const existingProd = existingBySku.get(cleanSku.toLowerCase());
+
+          if (existingProd) {
+            const nextStock: StockMap = { ...(existingProd.stock || {}) };
+            let incomingTotal = 0;
+            for (const [bId, rawQty] of Object.entries(item.stock || {})) {
+              const q = Math.max(0, Math.floor(Number(rawQty) || 0));
+              if (q > 0) {
+                nextStock[bId] = (nextStock[bId] || 0) + q;
+                incomingTotal += q;
+              }
+            }
+            const nextActive = incomingTotal > 0 ? true : existingProd.active !== false;
+            batch.update(doc(db, 'products', existingProd.id), {
+              stock: nextStock,
+              active: nextActive,
+              updatedAt: serverTimestamp(),
+            });
+            const updatedRec: Product = {
+              ...existingProd,
+              stock: nextStock,
+              active: nextActive,
+            };
+            existingBySku.set(cleanSku.toLowerCase(), updatedRec);
+            updatedCount += 1;
+            updatedProducts.push(updatedRec);
+            continue;
+          }
+
           const prodId = generateId('prod');
           const prodRef = doc(db, 'products', prodId);
 
           const payload: Record<string, unknown> = {
-            sku: item.barcodeSKU,
-            barcodeSKU: item.barcodeSKU,
+            sku: cleanSku,
+            barcodeSKU: cleanSku,
             name: item.name,
             category: item.category,
             size: item.size,
             color: item.color,
             price: item.price,
             stock: item.stock,
+            active: true,
             createdByUid: actor.id,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -792,16 +947,17 @@ const inventoryService: IInventoryService = {
           }
 
           batch.set(prodRef, payload);
-          createdProducts.push({
+          const createdRec: Product = {
             id: prodId,
-            sku: item.barcodeSKU,
-            barcodeSKU: item.barcodeSKU,
+            sku: cleanSku,
+            barcodeSKU: cleanSku,
             name: item.name,
             category: item.category,
             size: item.size,
             color: item.color,
             price: item.price,
             stock: item.stock,
+            active: true,
             createdByUid: actor.id,
             codigoModelo: item.codigoModelo,
             codigoActual: item.codigoActual,
@@ -809,10 +965,15 @@ const inventoryService: IInventoryService = {
             especificaciones: item.especificaciones,
             estatusOriginal: item.estatusOriginal,
             costoReferencia: item.costoReferencia,
-          });
+          };
+          existingBySku.set(cleanSku.toLowerCase(), createdRec);
+          insertedCount += 1;
+          createdProducts.push(createdRec);
         }
 
-        if (batchIdx === totalBatches - 1) {
+        const shouldSkipLog =
+          input.skipAuditLog !== undefined ? input.skipAuditLog : batchIdx < totalBatches - 1;
+        if (!shouldSkipLog) {
           batch.set(
             doc(db, 'audit_logs', generateId('log')),
             buildFirestoreAuditDoc({
@@ -828,10 +989,10 @@ const inventoryService: IInventoryService = {
         }
 
         await batch.commit();
-        insertedCount += chunk.length;
+        processedCount += chunk.length;
 
         onProgress?.({
-          done: insertedCount,
+          done: processedCount,
           total: totalItems,
           currentBatch: batchIdx + 1,
           totalBatches,
@@ -840,8 +1001,10 @@ const inventoryService: IInventoryService = {
 
       const result: BulkExcelImportResult = {
         insertedCount,
+        updatedCount,
         categoriesAdded: input.categoriesToAdd,
         createdProducts,
+        updatedProducts,
       };
       return result;
     } catch (err) {

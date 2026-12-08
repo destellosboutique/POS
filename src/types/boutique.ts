@@ -55,7 +55,9 @@ export type ActionType =
   | 'AUDITORIA_INVENTARIO'
   | 'PROMOCION_CREADA'
   | 'PROMOCION_EDITADA'
-  | 'PROMOCION_ELIMINADA';
+  | 'PROMOCION_ELIMINADA'
+  | 'ARCHIVO_PRODUCTO'
+  | 'REACTIVACION_PRODUCTO';
 
 export const ACTION_TYPE_LABELS: Record<ActionType, string> = {
   INICIO_SESION: 'Inicio de sesión',
@@ -88,6 +90,8 @@ export const ACTION_TYPE_LABELS: Record<ActionType, string> = {
   PROMOCION_CREADA: 'Creación de promoción',
   PROMOCION_EDITADA: 'Edición de promoción',
   PROMOCION_ELIMINADA: 'Eliminación de promoción',
+  ARCHIVO_PRODUCTO: 'Archivo de producto',
+  REACTIVACION_PRODUCTO: 'Reactivación de producto',
 };
 
 export interface UserPermissions {
@@ -225,6 +229,7 @@ export interface Product {
   costoReferencia?: number;
   price: number;
   stock: StockMap;
+  active?: boolean;
   createdByUid: string;
   createdAt?: AppTimestamp;
   updatedAt?: AppTimestamp;

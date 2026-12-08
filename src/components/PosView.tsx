@@ -396,8 +396,9 @@ export function PosView({
   }, [recentSales, historyFolioSearch, historyDateFilter, isAdmin, operatingScope, activeBranch]);
 
   const posCatalogProducts = useMemo(() => {
-    if (isAdmin) return products;
-    return products.filter((p) => (p.stock?.[activeBranch] ?? 0) > 0);
+    const activeOnly = products.filter((p) => p.active !== false);
+    if (isAdmin) return activeOnly;
+    return activeOnly.filter((p) => (p.stock?.[activeBranch] ?? 0) > 0);
   }, [products, isAdmin, activeBranch]);
 
   const filteredProducts = useMemo(() => {
@@ -915,6 +916,15 @@ export function PosView({
     if (!match) {
       playScanErrorBeep();
       showScanFeedback('error', `Código "${code}" no encontrado en el catálogo.`);
+      return;
+    }
+
+    if (match.active === false) {
+      playScanErrorBeep();
+      showScanFeedback(
+        'error',
+        `"${match.name}" está archivado / descontinuado y no está disponible para venta.`
+      );
       return;
     }
 

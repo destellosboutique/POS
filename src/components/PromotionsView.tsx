@@ -505,7 +505,9 @@ function PromotionFormModal({
   const isEdit = Boolean(editingPromo);
 
   const sortedProducts = useMemo(() => {
-    return [...products].sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
+    return products
+      .filter((p) => p.active !== false)
+      .sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
   }, [products]);
 
   const [name, setName] = useState(editingPromo?.name || '');

@@ -79,9 +79,12 @@ export function resolveAutoPromotionsForProduct({
       let giftProduct: Product | null = null;
 
       if (rule.matchType === 'product') {
-        giftProduct = products.find((p) => p.id === rule.productId) || null;
+        giftProduct =
+          products.find((p) => p.id === rule.productId && p.active !== false) || null;
       } else if (rule.category) {
-        const categoryCandidates = products.filter((p) => p.category === rule.category);
+        const categoryCandidates = products.filter(
+          (p) => p.active !== false && p.category === rule.category
+        );
         giftProduct =
           categoryCandidates.find(
             (p) => (p.stock?.[activeBranch] ?? 0) - (qtyMap.get(p.id) || 0) >= requestedQty

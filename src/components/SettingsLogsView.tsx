@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Barcode,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ClipboardList,
   Clock,
   Globe,
@@ -14,6 +16,7 @@ import {
   RotateCcw,
   Save,
   ScanBarcode,
+  Search,
   ShieldCheck,
   Sun,
   Trash2,
@@ -37,7 +40,6 @@ import {
 } from '../lib/cashRegister';
 import {
   formatCurrency,
-  formatDateInputValue,
   formatDateTime,
   getInitials,
   toMillis,
@@ -64,6 +66,7 @@ import {
   type Product,
   type Sale,
   type SaleReturn,
+  type UserProfile,
 } from '../types/boutique';
 import {
   MxnDenominationCounter,
@@ -119,13 +122,20 @@ export function SettingsLogsView() {
   const logoFileInputRef = useRef<HTMLInputElement>(null);
 
   // Audit logs state (Admin only)
+  const LOGS_PAGE_SIZE = 50;
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [logsPage, setLogsPage] = useState(1);
+  const [totalLogs, setTotalLogs] = useState(0);
+  const [logsTotalPages, setLogsTotalPages] = useState(1);
+  const [logSearch, setLogSearch] = useState('');
+  const [debouncedLogSearch, setDebouncedLogSearch] = useState('');
   const [filterUser, setFilterUser] = useState('');
   const [filterBranch, setFilterBranch] = useState<string>('all');
   const [filterAction, setFilterAction] = useState<string>('all');
   const [filterDateFrom, setFilterDateFrom] = useState('');
   const [filterDateTo, setFilterDateTo] = useState('');
+  const [knownUsers, setKnownUsers] = useState<UserProfile[]>([]);
 
   // Open Cash Registers Monitor state (Admin only)
   const [allCashShifts, setAllCashShifts] = useState<CashRegisterShift[]>([]);
@@ -160,15 +170,43 @@ export function SettingsLogsView() {
       return;
     }
     setFilterBranch(operatingScope === 'general' ? 'all' : operatingScope);
+    setLogsPage(1);
   }, [isAdmin, operatingScope]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedLogSearch(logSearch.trim());
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [logSearch]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const unsub = authService.subscribeUsers(setKnownUsers, (err) => console.error(err));
+    return () => unsub();
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!isAdmin) return;
     setLoadingLogs(true);
-    const unsub = logService.subscribeLogs(
-      250,
-      (list) => {
-        setLogs(list);
+    const unsub = logService.subscribePaginatedLogs(
+      {
+        page: logsPage,
+        limit: LOGS_PAGE_SIZE,
+        search: debouncedLogSearch,
+        user: filterUser,
+        branchId: filterBranch,
+        actionType: filterAction,
+        dateFrom: filterDateFrom,
+        dateTo: filterDateTo,
+      },
+      (result) => {
+        setLogs(result.items);
+        setTotalLogs(result.total);
+        setLogsTotalPages(Math.max(1, result.totalPages));
+        if (result.page !== logsPage) {
+          setLogsPage(result.page);
+        }
         setLoadingLogs(false);
       },
       (err) => {
@@ -177,7 +215,16 @@ export function SettingsLogsView() {
       }
     );
     return () => unsub();
-  }, [isAdmin]);
+  }, [
+    isAdmin,
+    logsPage,
+    debouncedLogSearch,
+    filterUser,
+    filterBranch,
+    filterAction,
+    filterDateFrom,
+    filterDateTo,
+  ]);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -252,6 +299,12 @@ export function SettingsLogsView() {
 
   const uniqueUsersInLogs = useMemo(() => {
     const map = new Map<string, string>();
+    for (const u of knownUsers) {
+      const id = u.usuario || u.id;
+      if (id && !map.has(id)) {
+        map.set(id, u.nombreCompleto);
+      }
+    }
     for (const l of logs) {
       const id = getLogUserIdentifier(l);
       if (!map.has(id)) {
@@ -259,24 +312,7 @@ export function SettingsLogsView() {
       }
     }
     return Array.from(map.entries()).map(([identifier, name]) => ({ identifier, name }));
-  }, [logs]);
-
-  const filteredLogs = useMemo(() => {
-    return logs.filter((log) => {
-      if (filterUser && getLogUserIdentifier(log) !== filterUser) return false;
-      if (filterBranch !== 'all' && log.branchId !== filterBranch) return false;
-      if (filterAction !== 'all' && log.actionType !== filterAction) return false;
-
-      if (filterDateFrom || filterDateTo) {
-        const logDate = formatDateInputValue(log.createdAt);
-        if (!logDate) return false;
-        if (filterDateFrom && logDate < filterDateFrom) return false;
-        if (filterDateTo && logDate > filterDateTo) return false;
-      }
-
-      return true;
-    });
-  }, [logs, filterUser, filterBranch, filterAction, filterDateFrom, filterDateTo]);
+  }, [knownUsers, logs]);
 
   if (!profile) return null;
 
@@ -398,11 +434,14 @@ export function SettingsLogsView() {
   };
 
   const clearLogFilters = () => {
+    setLogSearch('');
+    setDebouncedLogSearch('');
     setFilterUser('');
     setFilterBranch('all');
     setFilterAction('all');
     setFilterDateFrom('');
     setFilterDateTo('');
+    setLogsPage(1);
   };
 
   const activeTestBranchId =
@@ -1126,7 +1165,8 @@ export function SettingsLogsView() {
                 </div>
               </div>
 
-              {(filterUser ||
+              {(logSearch.trim() ||
+                filterUser ||
                 filterBranch !== 'all' ||
                 filterAction !== 'all' ||
                 filterDateFrom ||
@@ -1137,6 +1177,35 @@ export function SettingsLogsView() {
                   className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer self-start sm:self-auto"
                 >
                   Limpiar filtros
+                </button>
+              )}
+            </div>
+
+            {/* Text Search */}
+            <div className="relative">
+              <Search className="w-4 h-4 text-stone-400 dark:text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={logSearch}
+                onChange={(e) => {
+                  setLogSearch(e.target.value);
+                  setLogsPage(1);
+                }}
+                placeholder="Buscar en bitácora por descripción, usuario, acción o sucursal..."
+                className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-9 pr-9 py-2 text-xs text-stone-900 dark:text-zinc-100 placeholder:text-stone-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-amber-600/30"
+              />
+              {logSearch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLogSearch('');
+                    setDebouncedLogSearch('');
+                    setLogsPage(1);
+                  }}
+                  aria-label="Limpiar búsqueda"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-stone-400 hover:text-stone-700 dark:hover:text-zinc-200 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
@@ -1168,6 +1237,7 @@ export function SettingsLogsView() {
                       onClick={() => {
                         setFilterDateFrom(preset.from);
                         setFilterDateTo(preset.to);
+                        setLogsPage(1);
                       }}
                       className={`px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors cursor-pointer ${
                         isActive
@@ -1190,7 +1260,10 @@ export function SettingsLogsView() {
                 </label>
                 <select
                   value={filterUser}
-                  onChange={(e) => setFilterUser(e.target.value)}
+                  onChange={(e) => {
+                    setFilterUser(e.target.value);
+                    setLogsPage(1);
+                  }}
                   className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100"
                 >
                   <option value="">Todos los usuarios</option>
@@ -1208,7 +1281,10 @@ export function SettingsLogsView() {
                 </label>
                 <select
                   value={filterBranch}
-                  onChange={(e) => setFilterBranch(e.target.value)}
+                  onChange={(e) => {
+                    setFilterBranch(e.target.value);
+                    setLogsPage(1);
+                  }}
                   className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100"
                 >
                   <option value="all">Todas las sucursales</option>
@@ -1226,7 +1302,10 @@ export function SettingsLogsView() {
                 </label>
                 <select
                   value={filterAction}
-                  onChange={(e) => setFilterAction(e.target.value)}
+                  onChange={(e) => {
+                    setFilterAction(e.target.value);
+                    setLogsPage(1);
+                  }}
                   className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100"
                 >
                   <option value="all">Todas las acciones</option>
@@ -1255,6 +1334,7 @@ export function SettingsLogsView() {
                     if (val && filterDateTo && val > filterDateTo) {
                       setFilterDateTo(val);
                     }
+                    setLogsPage(1);
                   }}
                   size="sm"
                   align="left"
@@ -1278,6 +1358,7 @@ export function SettingsLogsView() {
                     if (val && filterDateFrom && val < filterDateFrom) {
                       setFilterDateFrom(val);
                     }
+                    setLogsPage(1);
                   }}
                   size="sm"
                   align="right"
@@ -1292,53 +1373,104 @@ export function SettingsLogsView() {
                 <div key={i} className="h-10 rounded-md bg-stone-100 dark:bg-zinc-800 animate-pulse" />
               ))}
             </div>
-          ) : filteredLogs.length === 0 ? (
+          ) : logs.length === 0 ? (
             <div className="px-6 py-12 text-center text-sm text-stone-500 dark:text-zinc-400">
               No hay registros de auditoría que coincidan con los filtros seleccionados.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-xs font-medium text-stone-500 dark:text-zinc-400">
-                    <th className="py-3 px-4 whitespace-nowrap">Fecha y hora</th>
-                    <th className="py-3 px-4">Usuario</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Sucursal</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Acción</th>
-                    <th className="py-3 px-4">Descripción detallada</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80 text-xs">
-                  {filteredLogs.map((log) => (
-                    <tr
-                      key={log.id}
-                      className="hover:bg-stone-50/80 dark:hover:bg-zinc-800/40 transition-colors"
-                    >
-                      <td className="py-3 px-4 font-mono-tabular text-stone-600 dark:text-zinc-400 whitespace-nowrap align-top">
-                        {formatDateTime(log.createdAt)}
-                      </td>
-                      <td className="py-3 px-4 align-top">
-                        <div className="font-medium text-stone-900 dark:text-zinc-100">
-                          {log.userName}
-                        </div>
-                        <div className="font-mono-tabular text-stone-500 dark:text-zinc-400">
-                          @{log.userUsuario || log.userEmail || 'usuario'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 text-stone-700 dark:text-zinc-300 whitespace-nowrap align-top">
-                        {log.branchId === 'all' ? 'Todas' : getBranchName(log.branchId)}
-                      </td>
-                      <td className="py-3 px-4 font-medium text-stone-900 dark:text-zinc-100 whitespace-nowrap align-top">
-                        {ACTION_TYPE_LABELS[log.actionType] || log.actionType}
-                      </td>
-                      <td className="py-3 px-4 text-stone-600 dark:text-zinc-300 leading-relaxed min-w-64 align-top">
-                        {log.description}
-                      </td>
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-xs font-medium text-stone-500 dark:text-zinc-400">
+                      <th className="py-3 px-4 whitespace-nowrap">Fecha y hora</th>
+                      <th className="py-3 px-4">Usuario</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Sucursal</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Acción</th>
+                      <th className="py-3 px-4">Descripción detallada</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80 text-xs">
+                    {logs.map((log) => (
+                      <tr
+                        key={log.id}
+                        className="hover:bg-stone-50/80 dark:hover:bg-zinc-800/40 transition-colors"
+                      >
+                        <td className="py-3 px-4 font-mono-tabular text-stone-600 dark:text-zinc-400 whitespace-nowrap align-top">
+                          {formatDateTime(log.createdAt)}
+                        </td>
+                        <td className="py-3 px-4 align-top">
+                          <div className="font-medium text-stone-900 dark:text-zinc-100">
+                            {log.userName}
+                          </div>
+                          <div className="font-mono-tabular text-stone-500 dark:text-zinc-400">
+                            @{log.userUsuario || log.userEmail || 'usuario'}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-stone-700 dark:text-zinc-300 whitespace-nowrap align-top">
+                          {log.branchId === 'all' ? 'Todas' : getBranchName(log.branchId)}
+                        </td>
+                        <td className="py-3 px-4 font-medium text-stone-900 dark:text-zinc-100 whitespace-nowrap align-top">
+                          {ACTION_TYPE_LABELS[log.actionType] || log.actionType}
+                        </td>
+                        <td className="py-3 px-4 text-stone-600 dark:text-zinc-300 leading-relaxed min-w-64 align-top">
+                          {log.description}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Pagination Footer */}
+              {(() => {
+                const safeTotalPages = Math.max(1, logsTotalPages);
+                const safePage = Math.min(logsPage, safeTotalPages);
+                const pageStart = totalLogs === 0 ? 0 : (safePage - 1) * LOGS_PAGE_SIZE + 1;
+                const pageEnd =
+                  totalLogs === 0
+                    ? 0
+                    : Math.min(totalLogs, (safePage - 1) * LOGS_PAGE_SIZE + logs.length);
+                return (
+                  <div className="px-4 py-3 border-t border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                    <p className="text-stone-600 dark:text-zinc-400 font-mono-tabular">
+                      Mostrando{' '}
+                      <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                        {pageStart}–{pageEnd}
+                      </span>{' '}
+                      de{' '}
+                      <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                        {totalLogs.toLocaleString('es-MX')}
+                      </span>{' '}
+                      registros
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setLogsPage((p) => Math.max(1, p - 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <span>Anterior</span>
+                      </button>
+                      <span className="px-2 font-mono-tabular text-stone-700 dark:text-zinc-300">
+                        Página {safePage} de {safeTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safePage >= safeTotalPages}
+                        onClick={() => setLogsPage((p) => Math.min(safeTotalPages, p + 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        <span>Siguiente</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+            </>
           )}
         </section>
       )}

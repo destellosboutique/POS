@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Barcode,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCheck,
   Download,
   Eye,
@@ -31,6 +33,8 @@ import type {
   InventoryAuditItem,
   Product,
 } from '../types/boutique';
+
+const AUDIT_PAGE_SIZE = 50;
 
 interface AuditsViewProps {
   products: Product[];
@@ -139,6 +143,7 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
   const [brandFilter, setBrandFilter] = useState<string>('Todas');
   const [search, setSearch] = useState('');
   const [onlyDiscrepancies, setOnlyDiscrepancies] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
   const [scanInput, setScanInput] = useState('');
   const [notes, setNotes] = useState('');
 
@@ -175,16 +180,21 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
   const canApplyAdjustment =
     isAdmin || (hasPermission('restockInventory') && hasPermission('discardStock'));
 
+  const activeProducts = useMemo(
+    () => products.filter((p) => p.active !== false),
+    [products]
+  );
+
   const availableBrands = useMemo(() => {
     const brandSet = new Set<string>();
-    for (const p of products) {
+    for (const p of activeProducts) {
       const b = (p.marca || '').trim();
       if (b) brandSet.add(b);
     }
     return Array.from(brandSet).sort((a, b) =>
       a.localeCompare(b, 'es', { sensitivity: 'base' })
     );
-  }, [products]);
+  }, [activeProducts]);
 
   useEffect(() => {
     if (categoryFilter !== 'Todas' && !categories.includes(categoryFilter)) {
@@ -221,7 +231,7 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
   }, [profile?.id, profile?.sucursalAsignada, isAdmin]);
 
   const auditScopeProducts = useMemo(() => {
-    return products
+    return activeProducts
       .filter((p) => {
         const matchesCat = categoryFilter === 'Todas' || p.category === categoryFilter;
         if (!matchesCat) return false;
@@ -230,7 +240,7 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
         return true;
       })
       .sort((a, b) => a.sku.localeCompare(b.sku, 'es', { sensitivity: 'base' }));
-  }, [products, categoryFilter, brandFilter]);
+  }, [activeProducts, categoryFilter, brandFilter]);
 
   const auditScopeRows = useMemo(() => {
     return auditScopeProducts.map((p) => {
@@ -295,6 +305,19 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
     });
   }, [auditScopeRows, search, onlyDiscrepancies]);
 
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search, categoryFilter, brandFilter, onlyDiscrepancies, activeBranch]);
+
+  const totalPages = Math.max(1, Math.ceil(visibleRows.length / AUDIT_PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const pageStartIdx = (safePage - 1) * AUDIT_PAGE_SIZE;
+  const pageEndIdx = Math.min(visibleRows.length, pageStartIdx + AUDIT_PAGE_SIZE);
+  const paginatedVisibleRows = useMemo(
+    () => visibleRows.slice(pageStartIdx, pageEndIdx),
+    [visibleRows, pageStartIdx, pageEndIdx]
+  );
+
   const scopedHistoryAudits = useMemo(() => {
     return audits.filter((a) => {
       if (isAdmin && operatingScope !== 'general' && a.branchId !== operatingScope) {
@@ -337,6 +360,15 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
       return;
     }
 
+    if (match.active === false) {
+      playScanErrorBeep();
+      showToast(
+        'error',
+        `"${match.name}" (${match.sku}) está archivado / descontinuado y no participa en auditorías activas.`
+      );
+      return;
+    }
+
     const inScope = auditScopeProducts.some((p) => p.id === match.id);
     if (!inScope) {
       playScanErrorBeep();
@@ -354,6 +386,27 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
       ...prev,
       [match.id]: nextCount,
     }));
+
+    const q = search.trim().toLowerCase();
+    const nextVisibleRows = auditScopeRows.filter(({ product: p, systemQty, countedQty }) => {
+      const effectiveCount = p.id === match.id ? nextCount : countedQty;
+      if (onlyDiscrepancies && effectiveCount - systemQty === 0) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.sku.toLowerCase().includes(q) ||
+        (p.barcodeSKU || '').toLowerCase().includes(q) ||
+        (p.codigoActual || '').toLowerCase().includes(q) ||
+        (p.marca || '').toLowerCase().includes(q) ||
+        p.color.toLowerCase().includes(q) ||
+        p.size.toLowerCase().includes(q)
+      );
+    });
+    const matchedIdx = nextVisibleRows.findIndex((r) => r.product.id === match.id);
+    if (matchedIdx >= 0) {
+      setCurrentPage(Math.floor(matchedIdx / AUDIT_PAGE_SIZE) + 1);
+    }
+
     playScanSuccessBeep();
     setHighlightedProductId(match.id);
     setTimeout(() => {
@@ -824,7 +877,7 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80 text-sm">
-                {visibleRows.map(({ product, systemQty, countedQty, difference }) => {
+                {paginatedVisibleRows.map(({ product, systemQty, countedQty, difference }) => {
                   const isHighlighted = highlightedProductId === product.id;
                   const diffClass =
                     difference === 0
@@ -914,6 +967,44 @@ export function AuditsView({ products, loadingProducts }: AuditsViewProps) {
                 })}
               </tbody>
             </table>
+          </div>
+
+          {/* Visual Pagination Bar */}
+          <div className="px-4 py-3 border-t border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <p className="text-stone-600 dark:text-zinc-400 font-mono-tabular">
+              Mostrando{' '}
+              <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                {pageStartIdx + 1}–{pageEndIdx}
+              </span>{' '}
+              de{' '}
+              <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                {visibleRows.length.toLocaleString('es-MX')}
+              </span>{' '}
+              productos
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Anterior</span>
+              </button>
+              <span className="px-2 font-mono-tabular text-stone-700 dark:text-zinc-300">
+                Página {safePage} de {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
+              >
+                <span>Siguiente</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
 
           {/* Audit Notes & Save Controls */}

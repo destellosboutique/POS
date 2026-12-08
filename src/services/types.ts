@@ -175,12 +175,15 @@ export interface BulkExcelImportInput {
   primaryBranchName: string;
   items: BulkImportProductEntry[];
   summaryText: string;
+  skipAuditLog?: boolean;
 }
 
 export interface BulkExcelImportResult {
   insertedCount: number;
+  updatedCount?: number;
   categoriesAdded: string[];
   createdProducts: Product[];
+  updatedProducts?: Product[];
 }
 
 export interface CreateInventoryAuditInput {
@@ -219,6 +222,13 @@ export interface IInventoryService {
     branchName: string
   ): Promise<void>;
   deleteProduct(productId: string): Promise<void>;
+  setProductActive(
+    productId: string,
+    active: boolean,
+    actor: ServiceActor,
+    branchId: BranchId,
+    branchName: string
+  ): Promise<void>;
   adjustStock(
     input: AdjustStockInput,
     actor: ServiceActor
@@ -504,11 +514,35 @@ export interface IPromotionService {
   deletePromotion(promotion: Promotion, actor: ServiceActor): Promise<void>;
 }
 
+export interface AuditLogsQuery {
+  page?: number;
+  limit?: number;
+  search?: string;
+  user?: string;
+  branchId?: BranchId | 'all';
+  actionType?: ActionType | 'all' | string;
+  dateFrom?: string;
+  dateTo?: string;
+}
+
+export interface PaginatedAuditLogsResult {
+  items: AuditLog[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+}
+
 export interface ILogService {
   recordAuditLog(payload: AuditPayload): Promise<void>;
   subscribeLogs(
     limitCount: number,
     onData: (logs: AuditLog[]) => void,
+    onError?: (err: Error) => void
+  ): Unsubscribe;
+  subscribePaginatedLogs(
+    options: AuditLogsQuery,
+    onData: (result: PaginatedAuditLogsResult) => void,
     onError?: (err: Error) => void
   ): Unsubscribe;
 }
