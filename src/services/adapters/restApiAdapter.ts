@@ -908,9 +908,15 @@ const promotionService: IPromotionService = {
   },
 
   async createPromotion(input, actor) {
+    const normalizedBranchId = input.branchId || null;
     const created = await apiRequest<Promotion>('/promotions', {
       method: 'POST',
-      body: JSON.stringify({ ...input, actor }),
+      body: JSON.stringify({
+        ...input,
+        branchId: normalizedBranchId,
+        branch_id: normalizedBranchId,
+        actor,
+      }),
     });
     emitTopic('promotions');
     emitTopic('audit_logs');
@@ -918,11 +924,17 @@ const promotionService: IPromotionService = {
   },
 
   async updatePromotion(existingPromotion, input, actor) {
+    const normalizedBranchId = input.branchId || null;
     const updated = await apiRequest<Promotion>(
       `/promotions/${encodeURIComponent(existingPromotion.id)}`,
       {
         method: 'PUT',
-        body: JSON.stringify({ ...input, actor }),
+        body: JSON.stringify({
+          ...input,
+          branchId: normalizedBranchId,
+          branch_id: normalizedBranchId,
+          actor,
+        }),
       }
     );
     emitTopic('promotions');

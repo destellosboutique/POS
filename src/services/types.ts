@@ -487,6 +487,7 @@ export interface ICustomerService {
 export interface PromotionUpsertInput {
   name: string;
   description: string;
+  branchId?: BranchId | null;
   benefitType: PromotionBenefitType;
   packagePrice?: number;
   startDate?: string;

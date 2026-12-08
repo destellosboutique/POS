@@ -196,7 +196,7 @@ service cloud.firestore {
 
     function isValidProduct(data) {
       return data.keys().hasAll(['sku', 'name', 'category', 'size', 'color', 'price', 'stock', 'createdByUid', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['sku', 'barcodeSKU', 'codigoModelo', 'codigoActual', 'name', 'category', 'size', 'color', 'marca', 'especificaciones', 'estatusOriginal', 'costoReferencia', 'price', 'stock', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['sku', 'barcodeSKU', 'codigoModelo', 'codigoActual', 'name', 'category', 'size', 'color', 'marca', 'especificaciones', 'estatusOriginal', 'costoReferencia', 'price', 'stock', 'active', 'createdByUid', 'createdAt', 'updatedAt'])
         && data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 64
         && (!('barcodeSKU' in data.keys()) || (data.barcodeSKU is string && data.barcodeSKU.size() <= 64))
         && (!('codigoModelo' in data.keys()) || (data.codigoModelo is string && data.codigoModelo.size() <= 64))
@@ -211,6 +211,7 @@ service cloud.firestore {
         && (!('costoReferencia' in data.keys()) || ((data.costoReferencia is int || data.costoReferencia is float) && data.costoReferencia >= 0 && data.costoReferencia <= 10000000))
         && (data.price is int || data.price is float) && data.price >= 0 && data.price <= 10000000
         && isValidStockMap(data.stock)
+        && (!('active' in data.keys()) || data.active is bool)
         && isValidId(data.createdByUid)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -445,10 +446,11 @@ service cloud.firestore {
 
     function isValidPromotion(data) {
       return data.keys().hasAll(['id', 'name', 'description', 'benefitType', 'active', 'items', 'createdByUid', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'name', 'description', 'benefitType', 'packagePrice', 'startDate', 'endDate', 'active', 'items', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'description', 'branchId', 'benefitType', 'packagePrice', 'startDate', 'endDate', 'active', 'items', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && data.description is string && data.description.size() <= 400
+        && (!('branchId' in data.keys()) || data.branchId == null || isValidBranchId(data.branchId))
         && data.benefitType in ['gift_items', 'package_price']
         && (!('packagePrice' in data.keys()) || ((data.packagePrice is int || data.packagePrice is float) && data.packagePrice >= 0 && data.packagePrice <= 10000000))
         && (!('startDate' in data.keys()) || (data.startDate is string && data.startDate.size() <= 20))
@@ -469,7 +471,7 @@ service cloud.firestore {
         && data.userUsuario is string && data.userUsuario.size() >= 1 && data.userUsuario.size() <= 64
         && isValidId(data.branchId)
         && data.branchName is string && data.branchName.size() >= 1 && data.branchName.size() <= 80
-        && data.actionType in ['INICIO_SESION', 'CIERRE_SESION', 'CREACION_USUARIO', 'EDICION_USUARIO', 'CAMBIO_PERMISOS', 'ALTA_PRODUCTO', 'IMPORTACION_EXCEL', 'ENTRADA_STOCK', 'DESCARTE_STOCK', 'VACIADO_INVENTARIO', 'VENTA_REALIZADA', 'VENTA_CANCELADA', 'DEVOLUCION_VENTA', 'CONFIGURACION_SUCURSALES', 'CONFIGURACION_CATEGORIAS', 'CONFIGURACION_EMPRESA', 'CREACION_CLIENTE', 'EDICION_CLIENTE', 'ELIMINACION_CLIENTE', 'APARTADO_CREADO', 'ABONO_APARTADO', 'APARTADO_LIQUIDADO', 'APARTADO_ENTREGADO', 'APARTADO_CANCELADO', 'APERTURA_CAJA', 'CIERRE_CAJA', 'AUDITORIA_INVENTARIO', 'PROMOCION_CREADA', 'PROMOCION_EDITADA', 'PROMOCION_ELIMINADA']
+        && data.actionType in ['INICIO_SESION', 'CIERRE_SESION', 'CREACION_USUARIO', 'EDICION_USUARIO', 'CAMBIO_PERMISOS', 'ALTA_PRODUCTO', 'ARCHIVO_PRODUCTO', 'REACTIVACION_PRODUCTO', 'IMPORTACION_EXCEL', 'ENTRADA_STOCK', 'DESCARTE_STOCK', 'VACIADO_INVENTARIO', 'VENTA_REALIZADA', 'VENTA_CANCELADA', 'DEVOLUCION_VENTA', 'CONFIGURACION_SUCURSALES', 'CONFIGURACION_CATEGORIAS', 'CONFIGURACION_EMPRESA', 'CREACION_CLIENTE', 'EDICION_CLIENTE', 'ELIMINACION_CLIENTE', 'APARTADO_CREADO', 'ABONO_APARTADO', 'APARTADO_LIQUIDADO', 'APARTADO_ENTREGADO', 'APARTADO_CANCELADO', 'APERTURA_CAJA', 'CIERRE_CAJA', 'AUDITORIA_INVENTARIO', 'PROMOCION_CREADA', 'PROMOCION_EDITADA', 'PROMOCION_ELIMINADA']
         && data.description is string && data.description.size() >= 1 && data.description.size() <= 600
         && data.createdAt is timestamp;
     }
@@ -531,7 +533,7 @@ service cloud.firestore {
         && incoming().createdByUid == existing().createdByUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcodeSKU', 'codigoModelo', 'codigoActual', 'name', 'category', 'size', 'color', 'marca', 'especificaciones', 'estatusOriginal', 'costoReferencia', 'price', 'stock', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcodeSKU', 'codigoModelo', 'codigoActual', 'name', 'category', 'size', 'color', 'marca', 'especificaciones', 'estatusOriginal', 'costoReferencia', 'price', 'stock', 'active', 'updatedAt']);
       allow delete: if isValidId(productId);
     }
 
@@ -624,7 +626,7 @@ service cloud.firestore {
 
     match /layaway_payments/{paymentId} {
       allow get: if isValidId(paymentId);
-      allow list: if request.query.limit <= 500;
+      allow list: if request.query.limit <= 5000;
       allow create: if isValidId(paymentId)
         && isValidLayawayPayment(incoming())
         && incoming().id == paymentId
@@ -686,7 +688,7 @@ service cloud.firestore {
         && incoming().createdByUid == existing().createdByUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'benefitType', 'packagePrice', 'startDate', 'endDate', 'active', 'items', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'branchId', 'benefitType', 'packagePrice', 'startDate', 'endDate', 'active', 'items', 'updatedAt']);
       allow delete: if isValidId(promotionId);
     }
   }

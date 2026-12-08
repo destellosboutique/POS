@@ -268,6 +268,8 @@ export interface Promotion {
   id: string;
   name: string;
   description: string;
+  branchId?: BranchId | null;
+  branchName?: string | null;
   benefitType: PromotionBenefitType;
   packagePrice?: number;
   startDate?: string;

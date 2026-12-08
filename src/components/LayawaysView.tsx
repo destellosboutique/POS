@@ -31,7 +31,10 @@ import { useAuth } from '../context/AuthContext';
 import { useHardware } from '../context/HardwareContext';
 import { useBarcodeScanner } from '../hooks/useBarcodeScanner';
 import { playScanErrorBeep, playScanSuccessBeep } from '../lib/sound';
-import { resolveAutoPromotionsForProduct } from '../lib/promotions';
+import {
+  isPromotionApplicableToBranch,
+  resolveAutoPromotionsForProduct,
+} from '../lib/promotions';
 import {
   FIELD_LIMITS,
   LAYAWAY_STATUS_LABELS,
@@ -766,9 +769,13 @@ function CreateLayawayModal({
     const nextQtyMap = new Map(existingQtyByProductId);
     nextQtyMap.set(product.id, totalSelected + 1);
 
+    const applicableBranchPromotions = promotions.filter((promo) =>
+      isPromotionApplicableToBranch(promo, activeBranch)
+    );
+
     const promoMatches = resolveAutoPromotionsForProduct({
       triggerProduct: product,
-      promotions,
+      promotions: applicableBranchPromotions,
       products,
       activeBranch,
       branchName,

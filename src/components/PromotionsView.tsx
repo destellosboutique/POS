@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Building2,
   Calendar,
   CheckCircle2,
   Edit3,
   Gift,
+  Globe,
   Layers,
   Package,
   Plus,
@@ -35,7 +37,7 @@ interface PromotionsViewProps {
 }
 
 export function PromotionsView({ promotions, loading, products }: PromotionsViewProps) {
-  const { profile, hasPermission } = useAuth();
+  const { profile, hasPermission, getBranchName } = useAuth();
   const canManage = profile?.rol === 'admin' || hasPermission('addProduct');
 
   const [search, setSearch] = useState('');
@@ -72,9 +74,14 @@ export function PromotionsView({ promotions, loading, products }: PromotionsView
       if (statusFilter === 'inactiva' && status.isCurrentlyValid) return false;
       if (!q) return true;
 
+      const branchLabel = promo.branchId
+        ? `${getBranchName(promo.branchId)} ${promo.branchName || ''}`.toLowerCase()
+        : 'general todas las sucursales';
+
       if (
         promo.name.toLowerCase().includes(q) ||
-        promo.description.toLowerCase().includes(q)
+        promo.description.toLowerCase().includes(q) ||
+        branchLabel.includes(q)
       ) {
         return true;
       }
@@ -86,7 +93,7 @@ export function PromotionsView({ promotions, loading, products }: PromotionsView
           (it.category || '').toLowerCase().includes(q)
       );
     });
-  }, [promotions, search, statusFilter, todayYmd]);
+  }, [promotions, search, statusFilter, todayYmd, getBranchName]);
 
   const handleToggleActive = async (promo: Promotion) => {
     if (!profile || !canManage) return;
@@ -320,8 +327,20 @@ export function PromotionsView({ promotions, loading, products }: PromotionsView
                     )}
                   </div>
 
-                  {/* Benefit & Date Row */}
+                  {/* Benefit, Branch Scope & Date Row */}
                   <div className="flex flex-wrap items-center gap-2 text-xs">
+                    {promo.branchId ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-medium">
+                        <Building2 className="w-3.5 h-3.5" />
+                        <span>{getBranchName(promo.branchId) || promo.branchName || promo.branchId}</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-stone-200 dark:border-zinc-700 bg-stone-100 dark:bg-zinc-800 text-stone-700 dark:text-zinc-200 font-medium">
+                        <Globe className="w-3.5 h-3.5" />
+                        <span>General (Todas)</span>
+                      </span>
+                    )}
+
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 font-medium">
                       <Gift className="w-3.5 h-3.5" />
                       <span>Artículos de regalo incluidos ($0.00)</span>
@@ -501,7 +520,7 @@ function PromotionFormModal({
   onClose,
   onSaved,
 }: PromotionFormModalProps) {
-  const { profile, categories } = useAuth();
+  const { profile, categories, branchList } = useAuth();
   const isEdit = Boolean(editingPromo);
 
   const sortedProducts = useMemo(() => {
@@ -512,6 +531,7 @@ function PromotionFormModal({
 
   const [name, setName] = useState(editingPromo?.name || '');
   const [description, setDescription] = useState(editingPromo?.description || '');
+  const [branchId, setBranchId] = useState<string>(editingPromo?.branchId || '');
   const [startDate, setStartDate] = useState(editingPromo?.startDate || '');
   const [endDate, setEndDate] = useState(editingPromo?.endDate || '');
   const [active, setActive] = useState(editingPromo ? editingPromo.active : true);
@@ -691,6 +711,7 @@ function PromotionFormModal({
     const payload: PromotionUpsertInput = {
       name: cleanName,
       description: truncateStr(description.trim(), FIELD_LIMITS.PROMO_DESC_MAX),
+      branchId: branchId ? branchId : null,
       benefitType: 'gift_items',
       ...(startDate ? { startDate } : {}),
       ...(endDate ? { endDate } : {}),
@@ -972,6 +993,34 @@ function PromotionFormModal({
                 placeholder="Ej. Al agregar cualquier vestido XV participante, se incluyen tiara y ramo sin costo..."
                 className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
               />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label
+                htmlFor="promo-branch-scope"
+                className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
+              >
+                Sucursal aplicable
+              </label>
+              <select
+                id="promo-branch-scope"
+                value={branchId}
+                onChange={(e) => setBranchId(e.target.value)}
+                className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+              >
+                <option value="">General (Todas las sucursales)</option>
+                {branchList.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                    {b.city ? ` — ${b.city}` : ''}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-[11px] text-stone-500 dark:text-zinc-400">
+                {branchId
+                  ? 'Esta promoción se aplicará únicamente en la sucursal seleccionada.'
+                  : 'Esta promoción estará disponible en todas las sucursales donde haya stock de regalo.'}
+              </p>
             </div>
 
             <div>

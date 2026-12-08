@@ -28,6 +28,11 @@ export function getPromotionValidityStatus(
   return { code: 'vigente', label: 'Vigente', isCurrentlyValid: true };
 }
 
+export function isPromotionApplicableToBranch(promo: Promotion, branchId: BranchId): boolean {
+  const promoBranchId = promo.branchId ?? null;
+  return !promoBranchId || promoBranchId === branchId;
+}
+
 export interface AutoPromoGiftMatch {
   promotion: Promotion;
   addedGifts: { product: Product; quantity: number }[];
@@ -57,6 +62,7 @@ export function resolveAutoPromotionsForProduct({
 
   for (const promo of promotions) {
     if (alreadyAppliedPromoIds.has(promo.id)) continue;
+    if (!isPromotionApplicableToBranch(promo, activeBranch)) continue;
     if (!getPromotionValidityStatus(promo, todayYmd).isCurrentlyValid) continue;
 
     const triggerRules = promo.items.filter((it) => !it.isGift);

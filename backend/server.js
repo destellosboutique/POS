@@ -258,6 +258,8 @@ function mapPromotionRow(row, items = []) {
     id: row.id,
     name: row.name,
     description: row.description || '',
+    branchId: row.branch_id || null,
+    branchName: row.branch_name || undefined,
     benefitType: row.benefit_type === 'package_price' ? 'package_price' : 'gift_items',
     packagePrice:
       row.package_price !== null && row.package_price !== undefined
@@ -2728,6 +2730,24 @@ app.post(
 
         const isPromo = Boolean(line.isPromo);
         const promotionId = line.promotionId ? truncateStr(line.promotionId, 64) : null;
+        if (isPromo && promotionId) {
+          const [promoRows] = await conn.query(
+            'SELECT id, branch_id, active FROM promotions WHERE id = ? LIMIT 1',
+            [promotionId]
+          );
+          if (promoRows.length > 0) {
+            const promoRow = promoRows[0];
+            if (!Boolean(promoRow.active)) {
+              throw new HttpError(409, 'La promoción seleccionada no está activa.');
+            }
+            if (promoRow.branch_id && promoRow.branch_id !== branchId) {
+              throw new HttpError(
+                409,
+                `La promoción seleccionada no aplica para la sucursal ${branchName}.`
+              );
+            }
+          }
+        }
         const originalPrice = Number(prod.price || 0);
         const unitPrice = isPromo ? 0 : originalPrice;
         const lineTotal = isPromo ? 0 : Number((unitPrice * qty).toFixed(2));
@@ -3436,7 +3456,7 @@ app.get(
   asyncHandler(async (req, res) => {
     const layawayId = req.query.layawayId ? String(req.query.layawayId) : null;
     const branchId = req.query.branchId ? String(req.query.branchId) : null;
-    const limitCount = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+    const limitCount = Math.min(5000, Math.max(1, Number(req.query.limit || 100)));
 
     const conditions = [];
     const params = [];
@@ -3511,7 +3531,11 @@ app.post(
         const [promoRows] = await conn.query('SELECT * FROM promotions WHERE id = ? LIMIT 1', [
           String(appliedPromotionId),
         ]);
-        if (promoRows.length > 0 && Boolean(promoRows[0].active)) {
+        if (
+          promoRows.length > 0 &&
+          Boolean(promoRows[0].active) &&
+          (!promoRows[0].branch_id || promoRows[0].branch_id === branchId)
+        ) {
           activePromo = promoRows[0];
         }
       }
@@ -4552,15 +4576,29 @@ app.post('/api/audit-logs', requireAuth, postLogHandler);
 // 13. Paquetes y Promociones (/api/promotions)
 // -----------------------------------------------------------------------------
 async function loadPromotionById(executor, promotionId) {
-  const [rows] = await executor.query('SELECT * FROM promotions WHERE id = ? LIMIT 1', [
-    promotionId,
-  ]);
+  const [rows] = await executor.query(
+    `SELECT p.*, b.name AS branch_name
+     FROM promotions p
+     LEFT JOIN branches b ON b.id = p.branch_id
+     WHERE p.id = ?
+     LIMIT 1`,
+    [promotionId]
+  );
   if (rows.length === 0) return null;
   const [itemRows] = await executor.query(
     'SELECT * FROM promotion_items WHERE promotion_id = ? ORDER BY sort_order ASC, id ASC',
     [promotionId]
   );
   return mapPromotionRow(rows[0], itemRows.map(mapPromotionItemRow));
+}
+
+function normalizePromotionBranchId(rawBranchId) {
+  if (rawBranchId === null || rawBranchId === undefined) return null;
+  const trimmed = String(rawBranchId).trim();
+  if (!trimmed || trimmed.toLowerCase() === 'general' || trimmed.toLowerCase() === 'all') {
+    return null;
+  }
+  return truncateStr(trimmed, 64);
 }
 
 function normalizePromotionItemsPayload(rawItems) {
@@ -4608,9 +4646,34 @@ function normalizePromotionItemsPayload(rawItems) {
 app.get(
   '/api/promotions',
   requireAuth,
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    const rawBranchFilter = req.query.branchId ?? req.query.branch_id;
+    const requestedBranchId = normalizePromotionBranchId(rawBranchFilter);
+    const activeOnly =
+      req.query.activeOnly === '1' ||
+      req.query.activeOnly === 'true' ||
+      req.query.active === '1' ||
+      req.query.active === 'true';
+
+    const whereParts = [];
+    const params = [];
+    if (requestedBranchId) {
+      whereParts.push('(p.branch_id IS NULL OR p.branch_id = ?)');
+      params.push(requestedBranchId);
+    }
+    if (activeOnly) {
+      whereParts.push('p.active = 1');
+    }
+    const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+
     const [promoRows] = await pool.query(
-      'SELECT * FROM promotions ORDER BY created_at DESC LIMIT 500'
+      `SELECT p.*, b.name AS branch_name
+       FROM promotions p
+       LEFT JOIN branches b ON b.id = p.branch_id
+       ${whereClause}
+       ORDER BY p.created_at DESC
+       LIMIT 500`,
+      params
     );
     if (promoRows.length === 0) {
       res.json([]);
@@ -4649,6 +4712,9 @@ app.post(
       active = true,
       items = [],
     } = req.body || {};
+    const rawBranchId =
+      req.body?.branchId !== undefined ? req.body.branchId : req.body?.branch_id;
+    const cleanBranchId = normalizePromotionBranchId(rawBranchId);
     const actor = resolveActor(req, req.body?.actor);
 
     const cleanName = truncateStr(name, 120);
@@ -4670,14 +4736,27 @@ app.post(
     const promoId = generateId('promo');
 
     const created = await withTransaction(async (conn) => {
+      let resolvedBranchName = 'General (Todas las sucursales)';
+      if (cleanBranchId) {
+        const [branchRows] = await conn.query(
+          'SELECT id, name FROM branches WHERE id = ? LIMIT 1',
+          [cleanBranchId]
+        );
+        if (branchRows.length === 0) {
+          throw new HttpError(400, 'La sucursal seleccionada para la promoción no existe.');
+        }
+        resolvedBranchName = branchRows[0].name || cleanBranchId;
+      }
+
       await conn.query(
         `INSERT INTO promotions (
-          id, name, description, benefit_type, package_price, start_date, end_date, active, created_by_uid, created_by_name
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, name, description, branch_id, benefit_type, package_price, start_date, end_date, active, created_by_uid, created_by_name
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           promoId,
           cleanName,
           truncateStr(description || '', 400),
+          cleanBranchId,
           safeBenefit,
           cleanPackagePrice,
           cleanStart,
@@ -4712,10 +4791,10 @@ app.post(
         userUid: actor.id,
         userName: actor.nombreCompleto,
         userUsuario: actor.usuario,
-        branchId: actor.sucursalAsignada || 'all',
-        branchName: 'General',
+        branchId: cleanBranchId || actor.sucursalAsignada || 'all',
+        branchName: cleanBranchId ? resolvedBranchName : 'General',
         actionType: 'PROMOCION_CREADA',
-        description: `Promoción creada "${cleanName}" (${safeBenefit === 'package_price' ? `Paquete ${formatCurrency(cleanPackagePrice || 0)}` : 'Artículos de regalo'}, ${normalizedItems.length} regla(s)).`,
+        description: `Promoción creada "${cleanName}" (${cleanBranchId ? `Sucursal: ${resolvedBranchName}` : 'General - Todas las sucursales'}, ${safeBenefit === 'package_price' ? `Paquete ${formatCurrency(cleanPackagePrice || 0)}` : 'Artículos de regalo'}, ${normalizedItems.length} regla(s)).`,
       });
 
       return loadPromotionById(conn, promoId);
@@ -4740,6 +4819,9 @@ app.put(
       active = true,
       items = [],
     } = req.body || {};
+    const rawBranchId =
+      req.body?.branchId !== undefined ? req.body.branchId : req.body?.branch_id;
+    const cleanBranchId = normalizePromotionBranchId(rawBranchId);
     const actor = resolveActor(req, req.body?.actor);
 
     const cleanName = truncateStr(name, 120);
@@ -4765,10 +4847,23 @@ app.put(
       ]);
       if (existing.length === 0) throw new HttpError(404, 'La promoción no existe.');
 
+      let resolvedBranchName = 'General (Todas las sucursales)';
+      if (cleanBranchId) {
+        const [branchRows] = await conn.query(
+          'SELECT id, name FROM branches WHERE id = ? LIMIT 1',
+          [cleanBranchId]
+        );
+        if (branchRows.length === 0) {
+          throw new HttpError(400, 'La sucursal seleccionada para la promoción no existe.');
+        }
+        resolvedBranchName = branchRows[0].name || cleanBranchId;
+      }
+
       await conn.query(
         `UPDATE promotions SET
           name = ?,
           description = ?,
+          branch_id = ?,
           benefit_type = ?,
           package_price = ?,
           start_date = ?,
@@ -4779,6 +4874,7 @@ app.put(
         [
           cleanName,
           truncateStr(description || '', 400),
+          cleanBranchId,
           safeBenefit,
           cleanPackagePrice,
           cleanStart,
@@ -4813,10 +4909,10 @@ app.put(
         userUid: actor.id,
         userName: actor.nombreCompleto,
         userUsuario: actor.usuario,
-        branchId: actor.sucursalAsignada || 'all',
-        branchName: 'General',
+        branchId: cleanBranchId || actor.sucursalAsignada || 'all',
+        branchName: cleanBranchId ? resolvedBranchName : 'General',
         actionType: 'PROMOCION_EDITADA',
-        description: `Promoción actualizada "${cleanName}" (${active ? 'Activa' : 'Inactiva'}).`,
+        description: `Promoción actualizada "${cleanName}" (${cleanBranchId ? `Sucursal: ${resolvedBranchName}` : 'General - Todas las sucursales'}, ${active ? 'Activa' : 'Inactiva'}).`,
       });
 
       return loadPromotionById(conn, promoId);
@@ -4932,7 +5028,45 @@ async function ensureProductsActiveColumn() {
   }
 }
 
+async function ensurePromotionsBranchColumn() {
+  try {
+    const [cols] = await pool.query(
+      `SELECT COUNT(*) AS cnt
+       FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'promotions' AND COLUMN_NAME = 'branch_id'`
+    );
+    if (Number(cols[0]?.cnt || 0) === 0) {
+      await pool.query(
+        'ALTER TABLE promotions ADD COLUMN branch_id VARCHAR(64) NULL AFTER description'
+      );
+    }
+    const [idxs] = await pool.query(
+      `SELECT COUNT(*) AS cnt
+       FROM information_schema.STATISTICS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'promotions' AND INDEX_NAME = 'idx_promotions_branch_active'`
+    );
+    if (Number(idxs[0]?.cnt || 0) === 0) {
+      await pool.query(
+        'ALTER TABLE promotions ADD INDEX idx_promotions_branch_active (branch_id, active)'
+      );
+    }
+    const [fks] = await pool.query(
+      `SELECT COUNT(*) AS cnt
+       FROM information_schema.TABLE_CONSTRAINTS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'promotions' AND CONSTRAINT_NAME = 'fk_promotions_branch'`
+    );
+    if (Number(fks[0]?.cnt || 0) === 0) {
+      await pool.query(
+        'ALTER TABLE promotions ADD CONSTRAINT fk_promotions_branch FOREIGN KEY (branch_id) REFERENCES branches (id) ON UPDATE CASCADE ON DELETE CASCADE'
+      );
+    }
+  } catch (err) {
+    console.warn('[Schema Check] No se pudo verificar columna promotions.branch_id:', err?.message || err);
+  }
+}
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Atelier Boutique REST API listening on http://0.0.0.0:${PORT}`);
   void ensureProductsActiveColumn();
+  void ensurePromotionsBranchColumn();
 });

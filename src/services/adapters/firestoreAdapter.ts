@@ -102,10 +102,11 @@ const logService: ILogService = {
   },
 
   subscribeLogs(limitCount, onData, onError) {
+    const safeLimit = Math.min(500, Math.max(1, Math.floor(Number(limitCount) || 50)));
     const q = query(
       collection(db, 'audit_logs'),
       orderBy('createdAt', 'desc'),
-      limit(limitCount)
+      limit(safeLimit)
     );
     return onSnapshot(
       q,
@@ -128,7 +129,7 @@ const logService: ILogService = {
     const q = query(
       collection(db, 'audit_logs'),
       orderBy('createdAt', 'desc'),
-      limit(1000)
+      limit(500)
     );
     return onSnapshot(
       q,
@@ -2308,9 +2309,12 @@ const layawayService: ILayawayService = {
         const nextSequence = currentSeq + 1;
         generatedFolio = formatLayawayFolio(input.branchId, nextSequence);
 
+        const promoData = promoSnap && promoSnap.exists() ? (promoSnap.data() as Promotion) : null;
         const activePromo =
-          promoSnap && promoSnap.exists() && Boolean(promoSnap.data()?.active)
-            ? (promoSnap.data() as Promotion)
+          promoData &&
+          Boolean(promoData.active) &&
+          (!promoData.branchId || promoData.branchId === input.branchId)
+            ? promoData
             : null;
 
         const validatedItems: SaleItem[] = [];
@@ -2918,11 +2922,16 @@ const promotionService: IPromotionService = {
     const cleanName = truncateStr(input.name, FIELD_LIMITS.PROMO_NAME_MAX);
     const cleanDesc = truncateStr(input.description || '', FIELD_LIMITS.PROMO_DESC_MAX);
     const cleanItems = sanitizeFirestorePromotionItems(input.items);
+    const cleanBranchId =
+      input.branchId && input.branchId !== 'general' && input.branchId !== 'all'
+        ? truncateStr(input.branchId, 128)
+        : null;
 
     const payload: Record<string, unknown> = {
       id: promoId,
       name: cleanName,
       description: cleanDesc,
+      branchId: cleanBranchId,
       benefitType: input.benefitType,
       active: Boolean(input.active),
       items: cleanItems,
@@ -2950,10 +2959,10 @@ const promotionService: IPromotionService = {
           userUid: actor.id,
           userName: actor.nombreCompleto,
           userUsuario: actor.usuario,
-          branchId: actor.sucursalAsignada || 'all',
-          branchName: 'General',
+          branchId: cleanBranchId || actor.sucursalAsignada || 'all',
+          branchName: cleanBranchId ? cleanBranchId : 'General',
           actionType: 'PROMOCION_CREADA',
-          description: `Promoción creada "${cleanName}" (${input.benefitType === 'package_price' ? `Paquete ${formatCurrency(Number(input.packagePrice || 0))}` : 'Artículos de regalo'}, ${cleanItems.length} regla(s)).`,
+          description: `Promoción creada "${cleanName}" (${cleanBranchId ? `Sucursal: ${cleanBranchId}` : 'General - Todas las sucursales'}, ${input.benefitType === 'package_price' ? `Paquete ${formatCurrency(Number(input.packagePrice || 0))}` : 'Artículos de regalo'}, ${cleanItems.length} regla(s)).`,
         })
       );
       await batch.commit();
@@ -2962,6 +2971,7 @@ const promotionService: IPromotionService = {
         id: promoId,
         name: cleanName,
         description: cleanDesc,
+        branchId: cleanBranchId,
         benefitType: input.benefitType,
         ...(input.benefitType === 'package_price'
           ? { packagePrice: Number(payload.packagePrice) }
@@ -2982,6 +2992,10 @@ const promotionService: IPromotionService = {
     const cleanName = truncateStr(input.name, FIELD_LIMITS.PROMO_NAME_MAX);
     const cleanDesc = truncateStr(input.description || '', FIELD_LIMITS.PROMO_DESC_MAX);
     const cleanItems = sanitizeFirestorePromotionItems(input.items);
+    const cleanBranchId =
+      input.branchId && input.branchId !== 'general' && input.branchId !== 'all'
+        ? truncateStr(input.branchId, 128)
+        : null;
 
     const nextPackagePrice =
       input.benefitType === 'package_price'
@@ -2997,6 +3011,7 @@ const promotionService: IPromotionService = {
     const updateFields: Record<string, unknown> = {
       name: cleanName,
       description: cleanDesc,
+      branchId: cleanBranchId,
       benefitType: input.benefitType,
       packagePrice: nextPackagePrice !== undefined ? nextPackagePrice : deleteField(),
       startDate: nextStartDate !== undefined ? nextStartDate : deleteField(),
@@ -3015,10 +3030,10 @@ const promotionService: IPromotionService = {
           userUid: actor.id,
           userName: actor.nombreCompleto,
           userUsuario: actor.usuario,
-          branchId: actor.sucursalAsignada || 'all',
-          branchName: 'General',
+          branchId: cleanBranchId || actor.sucursalAsignada || 'all',
+          branchName: cleanBranchId ? cleanBranchId : 'General',
           actionType: 'PROMOCION_EDITADA',
-          description: `Promoción actualizada "${cleanName}" (${input.active ? 'Activa' : 'Inactiva'}).`,
+          description: `Promoción actualizada "${cleanName}" (${cleanBranchId ? `Sucursal: ${cleanBranchId}` : 'General - Todas las sucursales'}, ${input.active ? 'Activa' : 'Inactiva'}).`,
         })
       );
       await batch.commit();
@@ -3027,6 +3042,7 @@ const promotionService: IPromotionService = {
         ...existingPromotion,
         name: cleanName,
         description: cleanDesc,
+        branchId: cleanBranchId,
         benefitType: input.benefitType,
         packagePrice: nextPackagePrice,
         startDate: nextStartDate,

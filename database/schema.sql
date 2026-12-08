@@ -195,6 +195,7 @@ CREATE TABLE IF NOT EXISTS promotions (
   id VARCHAR(64) NOT NULL,
   name VARCHAR(120) NOT NULL,
   description VARCHAR(400) NOT NULL DEFAULT '',
+  branch_id VARCHAR(64) NULL,
   benefit_type VARCHAR(24) NOT NULL DEFAULT 'gift_items',
   package_price DECIMAL(12, 2) NULL,
   start_date VARCHAR(20) NULL,
@@ -206,8 +207,11 @@ CREATE TABLE IF NOT EXISTS promotions (
   updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (id),
   INDEX idx_promotions_active_created (active, created_at),
+  INDEX idx_promotions_branch_active (branch_id, active),
   CONSTRAINT chk_promotions_benefit_type CHECK (benefit_type IN ('gift_items', 'package_price')),
   CONSTRAINT chk_promotions_package_price CHECK (package_price IS NULL OR package_price >= 0),
+  CONSTRAINT fk_promotions_branch FOREIGN KEY (branch_id)
+    REFERENCES branches (id) ON UPDATE CASCADE ON DELETE CASCADE,
   CONSTRAINT fk_promotions_created_by FOREIGN KEY (created_by_uid)
     REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
