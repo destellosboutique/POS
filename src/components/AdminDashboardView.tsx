@@ -2,8 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
-  Award,
-  BarChart3,
   BookmarkCheck,
   Building2,
   CheckCircle2,
@@ -448,52 +446,6 @@ export function AdminDashboardView({
     const maxTrendNet = trendPoints.reduce((m, p) => Math.max(m, p.net, p.gross), 0);
     const trendTotalNet = roundCurrency(trendPoints.reduce((sum, p) => sum + p.net, 0));
 
-    // 6. Top selling products in selected period
-    const productStatsMap = new Map<
-      string,
-      {
-        key: string;
-        name: string;
-        sku: string;
-        size: string;
-        color: string;
-        units: number;
-        revenue: number;
-      }
-    >();
-
-    for (const s of periodCompletedSales) {
-      for (const item of s.items || []) {
-        const key = item.productId || item.sku || item.name;
-        const qty = Math.max(0, Number(item.quantity) || 0);
-        const rev = Number(item.lineTotal) || qty * (Number(item.unitPrice) || 0);
-        const existing = productStatsMap.get(key);
-        if (existing) {
-          existing.units += qty;
-          existing.revenue = roundCurrency(existing.revenue + rev);
-        } else {
-          productStatsMap.set(key, {
-            key,
-            name: item.name,
-            sku: item.sku || '',
-            size: item.size || '',
-            color: item.color || '',
-            units: qty,
-            revenue: roundCurrency(rev),
-          });
-        }
-      }
-    }
-
-    const topProducts = Array.from(productStatsMap.values())
-      .sort((a, b) => {
-        if (b.units !== a.units) return b.units - a.units;
-        return b.revenue - a.revenue;
-      })
-      .slice(0, 6);
-
-    const maxTopProductUnits = topProducts.reduce((m, p) => Math.max(m, p.units), 0);
-
     return {
       activeProductsCount: activeProducts.length,
       totalUnitsInStock,
@@ -524,8 +476,6 @@ export function AdminDashboardView({
       trendPoints,
       maxTrendNet,
       trendTotalNet,
-      topProducts,
-      maxTopProductUnits,
       recentPeriodSales: periodCompletedSales.slice(0, 6),
     };
   }, [
@@ -1019,10 +969,8 @@ export function AdminDashboardView({
           </div>
         </section>
 
-        {/* Charts Row: Sales Trend & Top Selling Products */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Trend Chart */}
-          <section className="lg:col-span-7 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 flex flex-col justify-between">
+        {/* Sales Trend Chart */}
+        <section className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 flex flex-col justify-between">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
               <div className="flex items-center gap-2">
                 <TrendingUp className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
@@ -1120,89 +1068,7 @@ export function AdminDashboardView({
                 </div>
               </div>
             )}
-          </section>
-
-          {/* Top Selling Products */}
-          <section className="lg:col-span-5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 flex flex-col">
-            <div className="flex items-center justify-between gap-2 mb-4">
-              <div className="flex items-center gap-2">
-                <Award className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
-                <div>
-                  <h2 className="text-sm font-semibold text-stone-900 dark:text-zinc-100">
-                    Productos más vendidos
-                  </h2>
-                  <p className="text-[11px] text-stone-500 dark:text-zinc-400">
-                    {activePeriodLabel} · {activeScopeLabel}
-                  </p>
-                </div>
-              </div>
-              <BarChart3 className="w-4 h-4 text-stone-400 dark:text-zinc-500 shrink-0" />
-            </div>
-
-            {loadingSales ? (
-              <div className="space-y-3">
-                {[1, 2, 3, 4].map((i) => (
-                  <div key={i} className="h-10 rounded-md bg-stone-100 dark:bg-zinc-800 animate-pulse" />
-                ))}
-              </div>
-            ) : metrics.topProducts.length === 0 ? (
-              <div className="flex-1 flex flex-col items-center justify-center py-8 text-center text-xs text-stone-500 dark:text-zinc-400 gap-2">
-                <p>No hay ventas completadas en este período y sucursal.</p>
-                {period === 'today' && (
-                  <button
-                    type="button"
-                    onClick={() => setPeriod('30d')}
-                    className="text-amber-700 dark:text-amber-400 font-medium hover:underline cursor-pointer"
-                  >
-                    Ver últimos 30 días
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {metrics.topProducts.map((item, idx) => {
-                  const pct =
-                    metrics.maxTopProductUnits > 0
-                      ? Math.max(8, Math.round((item.units / metrics.maxTopProductUnits) * 100))
-                      : 0;
-                  return (
-                    <div key={item.key} className="space-y-1">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <div className="min-w-0 flex items-center gap-2">
-                          <span className="w-5 h-5 rounded-md bg-stone-100 dark:bg-zinc-800 font-mono-tabular font-semibold text-[11px] text-stone-700 dark:text-zinc-300 flex items-center justify-center shrink-0">
-                            {idx + 1}
-                          </span>
-                          <div className="min-w-0">
-                            <p className="font-medium text-stone-900 dark:text-zinc-100 truncate">
-                              {item.name}
-                            </p>
-                            <p className="text-[11px] font-mono-tabular text-stone-500 dark:text-zinc-400 truncate">
-                              {[item.sku, item.size, item.color].filter(Boolean).join(' · ')}
-                            </p>
-                          </div>
-                        </div>
-                        <div className="text-right font-mono-tabular shrink-0">
-                          <p className="font-semibold text-stone-900 dark:text-zinc-100">
-                            {item.units} u.
-                          </p>
-                          <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                            {formatCurrency(item.revenue)}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="h-1.5 rounded-full bg-stone-100 dark:bg-zinc-800 overflow-hidden">
-                        <div
-                          style={{ width: `${pct}%` }}
-                          className="h-full rounded-full bg-amber-600 dark:bg-amber-400 transition-all duration-300"
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        </div>
+        </section>
 
         {/* Comparative Branch Breakdown — Shown in Vista General for Admins */}
         {isAdmin && !scopeBranchId && (
