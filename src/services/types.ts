@@ -363,7 +363,7 @@ export interface ISalesService {
     actor: ServiceActor
   ): Promise<SaleReturn & { issuedLocallyAt?: Date }>;
   subscribeCashShifts(
-    branchId: BranchId,
+    branchId: BranchId | 'all',
     onData: (shifts: CashRegisterShift[]) => void,
     onError?: (err: Error) => void
   ): Unsubscribe;

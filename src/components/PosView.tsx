@@ -184,8 +184,14 @@ export function PosView({
   }, [isAdmin, operatingScope]);
 
   const openShift = useMemo(
-    () => cashShifts.find((s) => s.status === 'open') || null,
-    [cashShifts]
+    () =>
+      cashShifts.find(
+        (s) =>
+          s.status === 'open' &&
+          s.openedByUid === profile?.id &&
+          s.branchId === activeBranch
+      ) || null,
+    [cashShifts, profile?.id, activeBranch]
   );
 
   // Subscribe to cash_closures for activeBranch to enforce mandatory open register
@@ -1380,7 +1386,7 @@ export function PosView({
                 </span>
               </div>
               <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
-                No existe una caja abierta para <strong className="text-stone-900 dark:text-zinc-100">{branchLabel}</strong>. Abre el turno indicando tu fondo inicial para habilitar cobros, devoluciones y apartados.
+                No tienes una caja abierta a tu nombre en <strong className="text-stone-900 dark:text-zinc-100">{branchLabel}</strong>. Abre tu propio turno indicando tu fondo inicial para habilitar cobros, devoluciones y apartados.
               </p>
             </div>
           </div>
@@ -1471,12 +1477,12 @@ export function PosView({
               (openShift ? (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-xs font-medium text-emerald-800 dark:text-emerald-300 font-mono-tabular">
                   <Unlock className="w-3 h-3" />
-                  <span>Caja abierta · {openShift.folio}</span>
+                  <span>Tu caja abierta · {openShift.folio}</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-xs font-medium text-amber-800 dark:text-amber-300">
                   <Lock className="w-3 h-3" />
-                  <span>Caja cerrada</span>
+                  <span>Tu caja cerrada</span>
                 </span>
               ))}
           </div>

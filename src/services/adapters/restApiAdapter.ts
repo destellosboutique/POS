@@ -546,6 +546,7 @@ const salesService: ISalesService = {
       body: JSON.stringify({ ...input, actor }),
     });
     emitTopic('sales');
+    emitTopic('cash_registers');
     emitTopic('products');
     emitTopic('audit_logs');
     return { ...sale, issuedLocallyAt: new Date() };
@@ -557,6 +558,7 @@ const salesService: ISalesService = {
       body: JSON.stringify({ reason: input.reason, actor }),
     });
     emitTopic('sales');
+    emitTopic('cash_registers');
     emitTopic('products');
     emitTopic('audit_logs');
   },
@@ -592,6 +594,7 @@ const salesService: ISalesService = {
     );
     emitTopic('sale_returns');
     emitTopic('sales');
+    emitTopic('cash_registers');
     emitTopic('products');
     emitTopic('audit_logs');
     return { ...created, issuedLocallyAt: new Date() };
@@ -601,9 +604,11 @@ const salesService: ISalesService = {
     return createPollingSubscription(
       ['cash_registers'],
       async () => {
-        const list = await apiRequest<CashRegisterShift[]>(
-          `/cash-closures?branchId=${encodeURIComponent(branchId)}`
-        );
+        const url =
+          branchId === 'all'
+            ? '/cash-closures'
+            : `/cash-closures?branchId=${encodeURIComponent(branchId)}`;
+        const list = await apiRequest<CashRegisterShift[]>(url);
         return list.sort((a, b) => toMillis(b.openedAt) - toMillis(a.openedAt));
       },
       onData,
@@ -681,6 +686,7 @@ const layawayService: ILayawayService = {
     });
     emitTopic('layaways');
     emitTopic('layaway_payments');
+    emitTopic('cash_registers');
     emitTopic('products');
     emitTopic('audit_logs');
     return {
@@ -699,6 +705,7 @@ const layawayService: ILayawayService = {
     );
     emitTopic('layaways');
     emitTopic('layaway_payments');
+    emitTopic('cash_registers');
     emitTopic('audit_logs');
     return {
       receipt: { ...res.receipt, issuedLocallyAt: new Date() },

@@ -1883,11 +1883,14 @@ const salesService: ISalesService = {
   },
 
   subscribeCashShifts(branchId, onData, onError) {
-    const q = query(
-      collection(db, 'cash_registers'),
-      where('branchId', '==', branchId),
-      limit(100)
-    );
+    const q =
+      branchId === 'all'
+        ? query(collection(db, 'cash_registers'), limit(150))
+        : query(
+            collection(db, 'cash_registers'),
+            where('branchId', '==', branchId),
+            limit(100)
+          );
 
     return onSnapshot(
       q,

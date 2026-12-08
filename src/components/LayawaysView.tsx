@@ -128,8 +128,14 @@ export function LayawaysView({
   }, [profile?.id, activeBranch]);
 
   const activeBranchOpenShift = useMemo(
-    () => cashShifts.find((s) => s.status === 'open') || null,
-    [cashShifts]
+    () =>
+      cashShifts.find(
+        (s) =>
+          s.status === 'open' &&
+          s.openedByUid === profile?.id &&
+          s.branchId === activeBranch
+      ) || null,
+    [cashShifts, profile?.id, activeBranch]
   );
   const isCashRegisterBlocked = !loadingCashShift && !activeBranchOpenShift;
 
@@ -297,10 +303,10 @@ export function LayawaysView({
               </div>
               <div className="text-xs sm:text-sm text-amber-950 dark:text-amber-100">
                 <p className="font-semibold">
-                  Caja cerrada en {getBranchName(activeBranch)}
+                  Tu caja está cerrada en {getBranchName(activeBranch)}
                 </p>
                 <p className="text-amber-800 dark:text-amber-300 mt-0.5">
-                  No es posible registrar nuevos apartados ni abonos en esta sucursal hasta abrir caja en el Punto de Venta.
+                  No es posible registrar nuevos apartados ni abonos hasta que abras tu propio turno de caja en el Punto de Venta.
                 </p>
               </div>
             </div>
@@ -913,7 +919,7 @@ function CreateLayawayModal({
     setError(null);
 
     if (!hasOpenShift) {
-      setError('No hay una caja abierta en esta sucursal. Abre caja antes de registrar operaciones.');
+      setError('No tienes una caja abierta a tu nombre en esta sucursal. Abre tu propio turno antes de registrar operaciones.');
       return;
     }
 
@@ -1482,7 +1488,12 @@ function RegisterPaymentModal({ layaway, onClose, onPaid }: RegisterPaymentModal
     return () => unsub();
   }, [layaway.branchId]);
 
-  const hasOpenShift = branchShifts.some((s) => s.status === 'open');
+  const hasOpenShift = branchShifts.some(
+    (s) =>
+      s.status === 'open' &&
+      s.openedByUid === profile?.id &&
+      s.branchId === layaway.branchId
+  );
 
   if (!profile) return null;
 
@@ -1496,7 +1507,7 @@ function RegisterPaymentModal({ layaway, onClose, onPaid }: RegisterPaymentModal
     setError(null);
 
     if (!hasOpenShift) {
-      setError('No hay una caja abierta en esta sucursal. Abre caja antes de registrar operaciones.');
+      setError('No tienes una caja abierta a tu nombre en esta sucursal. Abre tu propio turno antes de registrar operaciones.');
       return;
     }
 
@@ -1582,7 +1593,7 @@ function RegisterPaymentModal({ layaway, onClose, onPaid }: RegisterPaymentModal
             <div className="rounded-lg border border-amber-300 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
               <Lock className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                No hay una caja abierta en <strong>{layaway.branchName}</strong>. Abre caja en el Punto de Venta antes de registrar este abono.
+                No tienes una caja abierta a tu nombre en <strong>{layaway.branchName}</strong>. Abre tu turno en el Punto de Venta antes de registrar este abono.
               </span>
             </div>
           )}

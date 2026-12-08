@@ -450,7 +450,8 @@ function mapLayawayPaymentRow(row) {
   };
 }
 
-function mapCashClosureRow(row) {
+function mapCashClosureRow(row, liveSummary = null) {
+  const s = liveSummary || {};
   return {
     id: row.id,
     folio: row.folio,
@@ -467,25 +468,25 @@ function mapCashClosureRow(row) {
     closedByName: row.closed_by_name || undefined,
     closedByUsuario: row.closed_by_usuario || undefined,
     closedAt: toIso(row.closed_at),
-    directSalesCount: Number(row.direct_sales_count || 0),
-    directSalesCash: Number(row.direct_sales_cash || 0),
-    directSalesCard: Number(row.direct_sales_card || 0),
-    directSalesTransfer: Number(row.direct_sales_transfer || 0),
-    directSalesTotal: Number(row.direct_sales_total || 0),
-    layawayPaymentsCount: Number(row.layaway_payments_count || 0),
-    layawayCash: Number(row.layaway_cash || 0),
-    layawayCard: Number(row.layaway_card || 0),
-    layawayTransfer: Number(row.layaway_transfer || 0),
-    layawayTotal: Number(row.layaway_total || 0),
-    returnsCount: Number(row.returns_count || 0),
-    returnsCash: Number(row.returns_cash || 0),
-    returnsCard: Number(row.returns_card || 0),
-    returnsTransfer: Number(row.returns_transfer || 0),
-    returnsTotal: Number(row.returns_total || 0),
-    expectedCashTotal: Number(row.expected_cash_total || 0),
-    totalCard: Number(row.total_card || 0),
-    totalTransfer: Number(row.total_transfer || 0),
-    grandTotalIncome: Number(row.grand_total_income || 0),
+    directSalesCount: liveSummary ? s.directSalesCount : Number(row.direct_sales_count || 0),
+    directSalesCash: liveSummary ? s.directSalesCash : Number(row.direct_sales_cash || 0),
+    directSalesCard: liveSummary ? s.directSalesCard : Number(row.direct_sales_card || 0),
+    directSalesTransfer: liveSummary ? s.directSalesTransfer : Number(row.direct_sales_transfer || 0),
+    directSalesTotal: liveSummary ? s.directSalesTotal : Number(row.direct_sales_total || 0),
+    layawayPaymentsCount: liveSummary ? s.layawayPaymentsCount : Number(row.layaway_payments_count || 0),
+    layawayCash: liveSummary ? s.layawayCash : Number(row.layaway_cash || 0),
+    layawayCard: liveSummary ? s.layawayCard : Number(row.layaway_card || 0),
+    layawayTransfer: liveSummary ? s.layawayTransfer : Number(row.layaway_transfer || 0),
+    layawayTotal: liveSummary ? s.layawayTotal : Number(row.layaway_total || 0),
+    returnsCount: liveSummary ? s.returnsCount : Number(row.returns_count || 0),
+    returnsCash: liveSummary ? s.returnsCash : Number(row.returns_cash || 0),
+    returnsCard: liveSummary ? s.returnsCard : Number(row.returns_card || 0),
+    returnsTransfer: liveSummary ? s.returnsTransfer : Number(row.returns_transfer || 0),
+    returnsTotal: liveSummary ? s.returnsTotal : Number(row.returns_total || 0),
+    expectedCashTotal: liveSummary ? s.expectedCashTotal : Number(row.expected_cash_total || 0),
+    totalCard: liveSummary ? s.totalCard : Number(row.total_card || 0),
+    totalTransfer: liveSummary ? s.totalTransfer : Number(row.total_transfer || 0),
+    grandTotalIncome: liveSummary ? s.grandTotalIncome : Number(row.grand_total_income || 0),
     countedCash: row.counted_cash !== null && row.counted_cash !== undefined ? Number(row.counted_cash) : undefined,
     difference: row.difference !== null && row.difference !== undefined ? Number(row.difference) : undefined,
     observations: row.observations || '',
@@ -2477,7 +2478,7 @@ app.post(
     const safeDiscountValue = Math.max(0, Number(Number(discountValue || 0).toFixed(2)));
 
     const createdSale = await withTransaction(async (conn) => {
-      await assertOpenCashShiftInTx(conn, branchId);
+      await assertOpenCashShiftInTx(conn, branchId, authUserRecord.id);
 
       const [counterRows] = await conn.query(
         'SELECT last_sequence FROM folio_counters WHERE counter_key = ? FOR UPDATE',
@@ -2880,7 +2881,7 @@ app.post(
         throw new HttpError(409, 'Esta venta ya fue devuelta en su totalidad.');
       }
 
-      await assertOpenCashShiftInTx(conn, sale.branch_id);
+      await assertOpenCashShiftInTx(conn, sale.branch_id, authUserRecord.id);
 
       const [saleItemRows] = await conn.query(
         'SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id ASC FOR UPDATE',
@@ -3264,6 +3265,7 @@ app.post(
   '/api/layaways',
   requireAuth,
   asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
     const {
       branchId,
       branchName,
@@ -3277,14 +3279,21 @@ app.post(
       reference = '',
       notes = '',
     } = req.body || {};
-    const actor = resolveActor(req, req.body?.actor);
+    const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
 
     if (!branchId || !customer?.id || !Array.isArray(items) || items.length === 0) {
       throw new HttpError(400, 'El apartado requiere sucursal, cliente y al menos un producto.');
     }
 
+    if (authUserRecord.rol !== 'admin' && branchId !== authUserRecord.sucursal_asignada) {
+      throw new HttpError(
+        403,
+        'Acceso denegado. Solo puedes registrar apartados en tu sucursal asignada.'
+      );
+    }
+
     const result = await withTransaction(async (conn) => {
-      await assertOpenCashShiftInTx(conn, branchId);
+      await assertOpenCashShiftInTx(conn, branchId, authUserRecord.id);
 
       const counterKey = `layaway_${branchId}`;
       const [counterRows] = await conn.query(
@@ -3534,6 +3543,7 @@ app.post(
   '/api/layaways/:id/payments',
   requireAuth,
   asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
     const layawayId = req.params.id;
     const {
       amount,
@@ -3542,7 +3552,7 @@ app.post(
       changeGiven = 0,
       reference = '',
     } = req.body || {};
-    const actor = resolveActor(req, req.body?.actor);
+    const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
     const payAmount = Number(amount || 0);
     if (payAmount <= 0) throw new HttpError(400, 'El monto del abono debe ser mayor a cero.');
 
@@ -3555,11 +3565,18 @@ app.post(
       if (rows.length === 0) throw new HttpError(404, 'El apartado ya no existe.');
       const fresh = rows[0];
 
+      if (authUserRecord.rol !== 'admin' && fresh.branch_id !== authUserRecord.sucursal_asignada) {
+        throw new HttpError(
+          403,
+          'Acceso denegado. Solo puedes registrar abonos en tu sucursal asignada.'
+        );
+      }
+
       if (fresh.status !== 'activo') {
         throw new HttpError(409, 'Este apartado ya no admite abonos porque no está activo.');
       }
 
-      await assertOpenCashShiftInTx(conn, fresh.branch_id);
+      await assertOpenCashShiftInTx(conn, fresh.branch_id, authUserRecord.id);
 
       const currentRemaining = Number(fresh.remaining_balance || 0);
       if (payAmount > currentRemaining + 0.001) {
@@ -3749,18 +3766,145 @@ app.post(
   })
 );
 
-// Helper para exigir caja abierta dentro de transacciones críticas
-async function assertOpenCashShiftInTx(conn, branchId) {
+function roundCurrency2(val) {
+  const num = Number(val || 0);
+  return Number((Number.isFinite(num) ? num : 0).toFixed(2));
+}
+
+// Helper para exigir caja abierta individual del usuario dentro de transacciones críticas
+async function assertOpenCashShiftInTx(conn, branchId, userId) {
   const [openRows] = await conn.query(
-    "SELECT id FROM cash_closures WHERE branch_id = ? AND status = 'open' LIMIT 1 FOR UPDATE",
-    [branchId]
+    "SELECT id FROM cash_closures WHERE branch_id = ? AND opened_by_uid = ? AND status = 'open' LIMIT 1 FOR UPDATE",
+    [branchId, userId]
   );
   if (openRows.length === 0) {
     throw new HttpError(
       409,
-      'No hay una caja abierta en esta sucursal. Abre caja antes de registrar operaciones.'
+      'No tienes una caja abierta en esta sucursal. Abre tu propio turno antes de registrar operaciones.'
     );
   }
+  return openRows[0];
+}
+
+// Calcula el corte individual exacto de un turno únicamente con las operaciones del usuario que abrió la caja
+async function computeCashShiftSummaryInDb(executor, shiftRow) {
+  const openingFund = roundCurrency2(shiftRow.opening_fund || 0);
+  const shiftOwnerUid = shiftRow.opened_by_uid || null;
+
+  if (!shiftOwnerUid || !shiftRow.opened_at) {
+    return {
+      directSalesCount: 0,
+      directSalesCash: 0,
+      directSalesCard: 0,
+      directSalesTransfer: 0,
+      directSalesTotal: 0,
+      layawayPaymentsCount: 0,
+      layawayCash: 0,
+      layawayCard: 0,
+      layawayTransfer: 0,
+      layawayTotal: 0,
+      returnsCount: 0,
+      returnsCash: 0,
+      returnsCard: 0,
+      returnsTransfer: 0,
+      returnsTotal: 0,
+      expectedCashTotal: openingFund,
+      totalCard: 0,
+      totalTransfer: 0,
+      grandTotalIncome: 0,
+    };
+  }
+
+  const [salesAggRows] = await executor.query(
+    `SELECT
+      COUNT(*) AS cnt,
+      COALESCE(SUM(cash_amount), 0) AS cash_sum,
+      COALESCE(SUM(card_amount), 0) AS card_sum,
+      COALESCE(SUM(transfer_amount), 0) AS transfer_sum
+    FROM sales
+    WHERE branch_id = ?
+      AND seller_uid = ?
+      AND status <> 'cancelada'
+      AND created_at >= ?`,
+    [shiftRow.branch_id, shiftOwnerUid, shiftRow.opened_at]
+  );
+
+  const [layawayAggRows] = await executor.query(
+    `SELECT
+      COUNT(*) AS cnt,
+      COALESCE(SUM(CASE WHEN payment_method = 'Efectivo' THEN amount ELSE 0 END), 0) AS cash_sum,
+      COALESCE(SUM(CASE WHEN payment_method = 'Tarjeta' THEN amount ELSE 0 END), 0) AS card_sum,
+      COALESCE(SUM(CASE WHEN payment_method = 'Transferencia' THEN amount ELSE 0 END), 0) AS transfer_sum
+    FROM layaway_payments
+    WHERE branch_id = ?
+      AND seller_uid = ?
+      AND created_at >= ?`,
+    [shiftRow.branch_id, shiftOwnerUid, shiftRow.opened_at]
+  );
+
+  const [returnAggRows] = await executor.query(
+    `SELECT
+      COUNT(*) AS cnt,
+      COALESCE(SUM(CASE WHEN refund_method = 'Efectivo' THEN total_refund ELSE 0 END), 0) AS cash_sum,
+      COALESCE(SUM(CASE WHEN refund_method = 'Tarjeta' THEN total_refund ELSE 0 END), 0) AS card_sum,
+      COALESCE(SUM(CASE WHEN refund_method = 'Transferencia' THEN total_refund ELSE 0 END), 0) AS transfer_sum
+    FROM sale_returns
+    WHERE branch_id = ?
+      AND processed_by_uid = ?
+      AND created_at >= ?`,
+    [shiftRow.branch_id, shiftOwnerUid, shiftRow.opened_at]
+  );
+
+  const sAgg = salesAggRows[0] || {};
+  const lAgg = layawayAggRows[0] || {};
+  const rAgg = returnAggRows[0] || {};
+
+  const directSalesCount = Number(sAgg.cnt || 0);
+  const directSalesCash = roundCurrency2(sAgg.cash_sum);
+  const directSalesCard = roundCurrency2(sAgg.card_sum);
+  const directSalesTransfer = roundCurrency2(sAgg.transfer_sum);
+  const directSalesTotal = roundCurrency2(directSalesCash + directSalesCard + directSalesTransfer);
+
+  const layawayPaymentsCount = Number(lAgg.cnt || 0);
+  const layawayCash = roundCurrency2(lAgg.cash_sum);
+  const layawayCard = roundCurrency2(lAgg.card_sum);
+  const layawayTransfer = roundCurrency2(lAgg.transfer_sum);
+  const layawayTotal = roundCurrency2(layawayCash + layawayCard + layawayTransfer);
+
+  const returnsCount = Number(rAgg.cnt || 0);
+  const returnsCash = roundCurrency2(rAgg.cash_sum);
+  const returnsCard = roundCurrency2(rAgg.card_sum);
+  const returnsTransfer = roundCurrency2(rAgg.transfer_sum);
+  const returnsTotal = roundCurrency2(returnsCash + returnsCard + returnsTransfer);
+
+  const expectedCashTotal = roundCurrency2(
+    openingFund + directSalesCash + layawayCash - returnsCash
+  );
+  const totalCard = roundCurrency2(directSalesCard + layawayCard - returnsCard);
+  const totalTransfer = roundCurrency2(directSalesTransfer + layawayTransfer - returnsTransfer);
+  const grandTotalIncome = roundCurrency2(directSalesTotal + layawayTotal - returnsTotal);
+
+  return {
+    directSalesCount,
+    directSalesCash,
+    directSalesCard,
+    directSalesTransfer,
+    directSalesTotal,
+    layawayPaymentsCount,
+    layawayCash,
+    layawayCard,
+    layawayTransfer,
+    layawayTotal,
+    returnsCount,
+    returnsCash,
+    returnsCard,
+    returnsTransfer,
+    returnsTotal,
+    expectedCashTotal,
+    totalCard,
+    totalTransfer,
+    grandTotalIncome,
+  };
 }
 
 // -----------------------------------------------------------------------------
@@ -3768,7 +3912,10 @@ async function assertOpenCashShiftInTx(conn, branchId) {
 // -----------------------------------------------------------------------------
 const getCashClosuresHandler = asyncHandler(async (req, res) => {
   const authUserRecord = await getAuthenticatedUserRecord(req);
-  const requestedBranchId = req.query.branchId ? String(req.query.branchId) : null;
+  const requestedBranchId =
+    req.query.branchId && String(req.query.branchId) !== 'all'
+      ? String(req.query.branchId)
+      : null;
 
   if (authUserRecord.rol !== 'admin') {
     const assignedBranch = authUserRecord.sucursal_asignada;
@@ -3777,20 +3924,37 @@ const getCashClosuresHandler = asyncHandler(async (req, res) => {
       return;
     }
     const [rows] = await pool.query(
-      "SELECT * FROM cash_closures WHERE branch_id = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 10",
-      [assignedBranch]
+      "SELECT * FROM cash_closures WHERE branch_id = ? AND opened_by_uid = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 10",
+      [assignedBranch, authUserRecord.id]
     );
-    res.json(rows.map(mapCashClosureRow));
+    const enriched = await Promise.all(
+      rows.map(async (row) => {
+        const liveSummary = await computeCashShiftSummaryInDb(pool, row);
+        return mapCashClosureRow(row, liveSummary);
+      })
+    );
+    res.json(enriched);
     return;
   }
 
-  const whereClause = requestedBranchId ? 'WHERE branch_id = ?' : '';
+  // Administrador: devuelve su propia caja abierta (si tiene), todas las cajas abiertas de todos los usuarios en cualquier sucursal, y el historial de cierres
+  const whereClause = requestedBranchId ? "WHERE (status = 'open' OR branch_id = ?)" : '';
   const params = requestedBranchId ? [requestedBranchId] : [];
   const [rows] = await pool.query(
-    `SELECT * FROM cash_closures ${whereClause} ORDER BY opened_at DESC LIMIT 100`,
+    `SELECT * FROM cash_closures ${whereClause} ORDER BY opened_at DESC LIMIT 150`,
     params
   );
-  res.json(rows.map(mapCashClosureRow));
+
+  const enriched = await Promise.all(
+    rows.map(async (row) => {
+      if (row.status === 'open') {
+        const liveSummary = await computeCashShiftSummaryInDb(pool, row);
+        return mapCashClosureRow(row, liveSummary);
+      }
+      return mapCashClosureRow(row);
+    })
+  );
+  res.json(enriched);
 });
 
 const getCashClosureByIdHandler = asyncHandler(async (req, res) => {
@@ -3803,15 +3967,19 @@ const getCashClosureByIdHandler = asyncHandler(async (req, res) => {
   const row = rows[0];
   if (
     authUserRecord.rol !== 'admin' &&
-    (row.status !== 'open' || row.branch_id !== authUserRecord.sucursal_asignada)
+    (row.status !== 'open' ||
+      row.opened_by_uid !== authUserRecord.id ||
+      row.branch_id !== authUserRecord.sucursal_asignada)
   ) {
     throw new HttpError(
       403,
-      'Acceso denegado. El historial de cortes de caja es exclusivo para administradores.'
+      'Acceso denegado. Solo puedes consultar tu propia caja abierta actual.'
     );
   }
 
-  res.json(mapCashClosureRow(row));
+  const liveSummary =
+    row.status === 'open' ? await computeCashShiftSummaryInDb(pool, row) : null;
+  res.json(mapCashClosureRow(row, liveSummary));
 });
 
 const openCashClosureHandler = asyncHandler(async (req, res) => {
@@ -3823,22 +3991,23 @@ const openCashClosureHandler = asyncHandler(async (req, res) => {
   if (authUserRecord.rol !== 'admin' && branchId !== authUserRecord.sucursal_asignada) {
     throw new HttpError(
       403,
-      'Acceso denegado. Solo puedes abrir la caja de tu sucursal asignada.'
+      'Acceso denegado. Solo puedes abrir tu caja en tu sucursal asignada.'
     );
   }
 
+  const safeOpeningFund = Math.max(0, roundCurrency2(openingFund));
   const shiftId = generateId('caja');
   const folio = formatCashShiftFolio(branchId);
 
   await withTransaction(async (conn) => {
     const [existingOpen] = await conn.query(
-      "SELECT id, folio FROM cash_closures WHERE branch_id = ? AND status = 'open' LIMIT 1 FOR UPDATE",
-      [branchId]
+      "SELECT id, folio FROM cash_closures WHERE branch_id = ? AND opened_by_uid = ? AND status = 'open' LIMIT 1 FOR UPDATE",
+      [branchId, actor.id]
     );
     if (existingOpen.length > 0) {
       throw new HttpError(
         409,
-        `Ya existe una caja abierta (${existingOpen[0].folio}) en esta sucursal.`
+        `Ya tienes una caja abierta (${existingOpen[0].folio}) en esta sucursal.`
       );
     }
 
@@ -3852,7 +4021,7 @@ const openCashClosureHandler = asyncHandler(async (req, res) => {
         folio,
         branchId,
         truncateStr(branchName || branchId, 80),
-        Number(openingFund || 0),
+        safeOpeningFund,
         actor.id,
         truncateStr(actor.nombreCompleto, 120),
         truncateStr(actor.usuario, 64),
@@ -3866,7 +4035,7 @@ const openCashClosureHandler = asyncHandler(async (req, res) => {
       branchId,
       branchName: branchName || branchId,
       actionType: 'APERTURA_CAJA',
-      description: `Apertura de caja folio ${folio} en ${branchName || branchId} con fondo inicial de ${formatCurrency(openingFund)}.`,
+      description: `Apertura de caja individual folio ${folio} de ${actor.nombreCompleto} (@${actor.usuario}) en ${branchName || branchId} con fondo inicial de ${formatCurrency(safeOpeningFund)}.`,
     });
   });
 
@@ -3876,17 +4045,9 @@ const openCashClosureHandler = asyncHandler(async (req, res) => {
 const closeCashClosureHandler = asyncHandler(async (req, res) => {
   const authUserRecord = await getAuthenticatedUserRecord(req);
   const shiftId = req.params.id;
-  const { shift, branchId, branchName, summary, countedCash = 0, difference = 0, observations = '' } =
-    req.body || {};
+  const { shift, branchId, branchName, countedCash = 0, observations = '' } = req.body || {};
   const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
-
-  const diffNum = Number(difference || 0);
-  const diffLabel =
-    diffNum === 0
-      ? 'Cuadre exacto ($0.00)'
-      : diffNum > 0
-        ? `Sobrante de ${formatCurrency(diffNum)}`
-        : `Faltante de ${formatCurrency(Math.abs(diffNum))}`;
+  const countedNum = Math.max(0, roundCurrency2(countedCash));
 
   const closedShift = await withTransaction(async (conn) => {
     const [existing] = await conn.query('SELECT * FROM cash_closures WHERE id = ? FOR UPDATE', [
@@ -3894,12 +4055,31 @@ const closeCashClosureHandler = asyncHandler(async (req, res) => {
     ]);
     if (existing.length === 0) throw new HttpError(404, 'Turno de caja no encontrado.');
     const row = existing[0];
-    if (authUserRecord.rol !== 'admin' && row.branch_id !== authUserRecord.sucursal_asignada) {
+    if (row.status !== 'open') {
+      throw new HttpError(409, 'Este turno de caja ya fue cerrado previamente.');
+    }
+
+    if (
+      authUserRecord.rol !== 'admin' &&
+      (row.branch_id !== authUserRecord.sucursal_asignada ||
+        row.opened_by_uid !== authUserRecord.id)
+    ) {
       throw new HttpError(
         403,
-        'Acceso denegado. Solo puedes realizar el corte de caja de tu sucursal asignada.'
+        'Acceso denegado. Solo puedes cerrar tu propia caja abierta en tu sucursal asignada.'
       );
     }
+
+    // Cálculo autoritativo individual en servidor con las operaciones del dueño del turno
+    const authoritativeSummary = await computeCashShiftSummaryInDb(conn, row);
+    const rawDiff = roundCurrency2(countedNum - authoritativeSummary.expectedCashTotal);
+    const diffNum = Math.abs(rawDiff) < 0.01 ? 0 : rawDiff;
+    const diffLabel =
+      diffNum === 0
+        ? 'Cuadre exacto ($0.00)'
+        : diffNum > 0
+          ? `Sobrante de ${formatCurrency(diffNum)}`
+          : `Faltante de ${formatCurrency(Math.abs(diffNum))}`;
 
     await conn.query(
       `UPDATE cash_closures SET
@@ -3936,40 +4116,45 @@ const closeCashClosureHandler = asyncHandler(async (req, res) => {
         actor.id,
         truncateStr(actor.nombreCompleto, 120),
         truncateStr(actor.usuario, 64),
-        Number(summary?.directSalesCount || 0),
-        Number(summary?.directSalesCash || 0),
-        Number(summary?.directSalesCard || 0),
-        Number(summary?.directSalesTransfer || 0),
-        Number(summary?.directSalesTotal || 0),
-        Number(summary?.layawayPaymentsCount || 0),
-        Number(summary?.layawayCash || 0),
-        Number(summary?.layawayCard || 0),
-        Number(summary?.layawayTransfer || 0),
-        Number(summary?.layawayTotal || 0),
-        Number(summary?.returnsCount || 0),
-        Number(summary?.returnsCash || 0),
-        Number(summary?.returnsCard || 0),
-        Number(summary?.returnsTransfer || 0),
-        Number(summary?.returnsTotal || 0),
-        Number(summary?.expectedCashTotal || 0),
-        Number(summary?.totalCard || 0),
-        Number(summary?.totalTransfer || 0),
-        Number(summary?.grandTotalIncome || 0),
-        Number(countedCash || 0),
+        authoritativeSummary.directSalesCount,
+        authoritativeSummary.directSalesCash,
+        authoritativeSummary.directSalesCard,
+        authoritativeSummary.directSalesTransfer,
+        authoritativeSummary.directSalesTotal,
+        authoritativeSummary.layawayPaymentsCount,
+        authoritativeSummary.layawayCash,
+        authoritativeSummary.layawayCard,
+        authoritativeSummary.layawayTransfer,
+        authoritativeSummary.layawayTotal,
+        authoritativeSummary.returnsCount,
+        authoritativeSummary.returnsCash,
+        authoritativeSummary.returnsCard,
+        authoritativeSummary.returnsTransfer,
+        authoritativeSummary.returnsTotal,
+        authoritativeSummary.expectedCashTotal,
+        authoritativeSummary.totalCard,
+        authoritativeSummary.totalTransfer,
+        authoritativeSummary.grandTotalIncome,
+        countedNum,
         diffNum,
         truncateStr(observations, 500),
         shiftId,
       ]
     );
 
+    const isAdminOverride = row.opened_by_uid && row.opened_by_uid !== actor.id;
+    const ownerNote = isAdminOverride
+      ? ` (cierre administrativo ejecutado por ${actor.nombreCompleto} sobre turno de ${row.opened_by_name})`
+      : '';
+
     await insertAuditLog(conn, {
       userUid: actor.id,
       userName: actor.nombreCompleto,
       userUsuario: actor.usuario,
-      branchId: branchId || row.branch_id,
-      branchName: branchName || row.branch_name,
+      branchId: row.branch_id || branchId,
+      branchName: row.branch_name || branchName,
       actionType: 'CIERRE_CAJA',
-      description: `Cierre de caja ${shift?.folio || row.folio} en ${branchName || row.branch_name}. Esperado efectivo: ${formatCurrency(summary?.expectedCashTotal || 0)}, Contado: ${formatCurrency(countedCash)}, Resultado: ${diffLabel}. Ingresos del turno: ${formatCurrency(summary?.grandTotalIncome || 0)}.`,
+      description: `Cierre de caja ${shift?.folio || row.folio} en ${row.branch_name || branchName}${ownerNote}. Esperado efectivo: ${formatCurrency(authoritativeSummary.expectedCashTotal)}, Contado: ${formatCurrency(countedNum)}, Resultado: ${diffLabel}. Ingresos del turno: ${formatCurrency(authoritativeSummary.grandTotalIncome)}.`,
     });
 
     const [updatedRows] = await conn.query('SELECT * FROM cash_closures WHERE id = ?', [shiftId]);
@@ -3992,6 +4177,11 @@ app.delete(
   '/api/cash-closures/:id',
   requireAuth,
   asyncHandler(async (req, res) => {
+    const authUserRecord = await getAuthenticatedUserRecord(req);
+    assertAdminUserRecord(
+      authUserRecord,
+      'Acceso denegado. Solo administradores pueden eliminar registros de cierre de caja.'
+    );
     await pool.query('DELETE FROM cash_closures WHERE id = ?', [req.params.id]);
     res.status(204).end();
   })
