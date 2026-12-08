@@ -558,7 +558,7 @@ async function getAuthenticatedUserRecord(req, executor = pool) {
     throw new HttpError(401, 'Sesión no autenticada.');
   }
   const [rows] = await executor.query(
-    'SELECT id, usuario, nombre_completo, rol, sucursal_asignada, activo FROM users WHERE id = ? LIMIT 1',
+    'SELECT id, usuario, nombre_completo, rol, sucursal_asignada, permisos, activo FROM users WHERE id = ? LIMIT 1',
     [uid]
   );
   if (rows.length === 0) {
@@ -569,6 +569,16 @@ async function getAuthenticatedUserRecord(req, executor = pool) {
     throw new HttpError(403, 'Tu cuenta se encuentra suspendida. Contacta a un administrador.');
   }
   return userRow;
+}
+
+function parseUserPermissions(rawPermisos) {
+  if (!rawPermisos) return {};
+  if (typeof rawPermisos === 'object') return rawPermisos;
+  try {
+    return JSON.parse(String(rawPermisos));
+  } catch {
+    return {};
+  }
 }
 
 function assertAdminUserRecord(
@@ -3923,14 +3933,19 @@ const getCashClosuresHandler = asyncHandler(async (req, res) => {
       res.json([]);
       return;
     }
+    // Permite ver las cajas abiertas en su sucursal asignada (para detectar turnos activos y permitir relevo o caja paralela),
+    // enriqueciendo totales únicamente para su propia caja abierta y ocultando totales de otros cajeros e historial cerrado.
     const [rows] = await pool.query(
-      "SELECT * FROM cash_closures WHERE branch_id = ? AND opened_by_uid = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 10",
-      [assignedBranch, authUserRecord.id]
+      "SELECT * FROM cash_closures WHERE branch_id = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 20",
+      [assignedBranch]
     );
     const enriched = await Promise.all(
       rows.map(async (row) => {
-        const liveSummary = await computeCashShiftSummaryInDb(pool, row);
-        return mapCashClosureRow(row, liveSummary);
+        if (row.opened_by_uid === authUserRecord.id) {
+          const liveSummary = await computeCashShiftSummaryInDb(pool, row);
+          return mapCashClosureRow(row, liveSummary);
+        }
+        return mapCashClosureRow(row);
       })
     );
     res.json(enriched);
@@ -4045,9 +4060,19 @@ const openCashClosureHandler = asyncHandler(async (req, res) => {
 const closeCashClosureHandler = asyncHandler(async (req, res) => {
   const authUserRecord = await getAuthenticatedUserRecord(req);
   const shiftId = req.params.id;
-  const { shift, branchId, branchName, countedCash = 0, observations = '' } = req.body || {};
+  const {
+    shift,
+    branchId,
+    branchName,
+    countedCash = 0,
+    observations = '',
+    closureMode = 'self',
+  } = req.body || {};
   const actor = resolveAuthenticatedActor(authUserRecord, resolveActor(req, req.body?.actor));
   const countedNum = Math.max(0, roundCurrency2(countedCash));
+  const normalizedMode =
+    closureMode === 'handover' || closureMode === 'admin' ? closureMode : 'self';
+  const rawObs = String(observations || '').trim();
 
   const closedShift = await withTransaction(async (conn) => {
     const [existing] = await conn.query('SELECT * FROM cash_closures WHERE id = ? FOR UPDATE', [
@@ -4059,16 +4084,46 @@ const closeCashClosureHandler = asyncHandler(async (req, res) => {
       throw new HttpError(409, 'Este turno de caja ya fue cerrado previamente.');
     }
 
-    if (
-      authUserRecord.rol !== 'admin' &&
-      (row.branch_id !== authUserRecord.sucursal_asignada ||
-        row.opened_by_uid !== authUserRecord.id)
-    ) {
-      throw new HttpError(
-        403,
-        'Acceso denegado. Solo puedes cerrar tu propia caja abierta en tu sucursal asignada.'
-      );
+    const isOwner = Boolean(row.opened_by_uid && row.opened_by_uid === authUserRecord.id);
+
+    if (authUserRecord.rol !== 'admin') {
+      if (row.branch_id !== authUserRecord.sucursal_asignada) {
+        throw new HttpError(
+          403,
+          'Acceso denegado. Solo puedes cerrar cajas dentro de tu sucursal asignada.'
+        );
+      }
+      if (!isOwner) {
+        const perms = parseUserPermissions(authUserRecord.permisos);
+        if (
+          normalizedMode !== 'handover' ||
+          (!perms.performSales && !perms.manageLayaways)
+        ) {
+          throw new HttpError(
+            403,
+            'Acceso denegado. Solo puedes cerrar la caja de otro cajero mediante relevo de turno en tu sucursal.'
+          );
+        }
+      }
     }
+
+    const isAdminClosure =
+      authUserRecord.rol === 'admin' &&
+      (normalizedMode === 'admin' || (!isOwner && normalizedMode !== 'handover'));
+    if (isAdminClosure && !rawObs) {
+      throw new HttpError(400, 'Las observaciones del cierre administrativo son obligatorias.');
+    }
+
+    let finalObservations = rawObs;
+    if (normalizedMode === 'handover' && !isOwner) {
+      const handoverPrefix = `Cierre por relevo de turno realizado por ${actor.nombreCompleto} (@${actor.usuario})`;
+      if (!rawObs) {
+        finalObservations = handoverPrefix;
+      } else if (!rawObs.toLowerCase().includes('relevo de turno')) {
+        finalObservations = `${handoverPrefix} | ${rawObs}`;
+      }
+    }
+    finalObservations = truncateStr(finalObservations, 500);
 
     // Cálculo autoritativo individual en servidor con las operaciones del dueño del turno
     const authoritativeSummary = await computeCashShiftSummaryInDb(conn, row);
@@ -4137,15 +4192,18 @@ const closeCashClosureHandler = asyncHandler(async (req, res) => {
         authoritativeSummary.grandTotalIncome,
         countedNum,
         diffNum,
-        truncateStr(observations, 500),
+        finalObservations,
         shiftId,
       ]
     );
 
-    const isAdminOverride = row.opened_by_uid && row.opened_by_uid !== actor.id;
-    const ownerNote = isAdminOverride
-      ? ` (cierre administrativo ejecutado por ${actor.nombreCompleto} sobre turno de ${row.opened_by_name})`
-      : '';
+    const ownerNote = !isOwner
+      ? normalizedMode === 'handover'
+        ? ` (cierre por relevo de turno realizado por ${actor.nombreCompleto} sobre turno de ${row.opened_by_name})`
+        : ` (cierre administrativo ejecutado por ${actor.nombreCompleto} sobre turno de ${row.opened_by_name})`
+      : isAdminClosure
+        ? ` (cierre administrativo ejecutado por ${actor.nombreCompleto})`
+        : '';
 
     await insertAuditLog(conn, {
       userUid: actor.id,
@@ -4154,7 +4212,7 @@ const closeCashClosureHandler = asyncHandler(async (req, res) => {
       branchId: row.branch_id || branchId,
       branchName: row.branch_name || branchName,
       actionType: 'CIERRE_CAJA',
-      description: `Cierre de caja ${shift?.folio || row.folio} en ${row.branch_name || branchName}${ownerNote}. Esperado efectivo: ${formatCurrency(authoritativeSummary.expectedCashTotal)}, Contado: ${formatCurrency(countedNum)}, Resultado: ${diffLabel}. Ingresos del turno: ${formatCurrency(authoritativeSummary.grandTotalIncome)}.`,
+      description: `Cierre de caja ${shift?.folio || row.folio} en ${row.branch_name || branchName}${ownerNote}. Esperado efectivo: ${formatCurrency(authoritativeSummary.expectedCashTotal)}, Contado: ${formatCurrency(countedNum)}, Resultado: ${diffLabel}. Ingresos del turno: ${formatCurrency(authoritativeSummary.grandTotalIncome)}.${finalObservations ? ` Obs: ${finalObservations}` : ''}`,
     });
 
     const [updatedRows] = await conn.query('SELECT * FROM cash_closures WHERE id = ?', [shiftId]);

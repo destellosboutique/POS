@@ -6,6 +6,7 @@ import {
   Banknote,
   Barcode,
   CheckCircle2,
+  Clock,
   CreditCard,
   Gift,
   Layers,
@@ -21,9 +22,18 @@ import {
   Unlock,
   UserCheck,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
-import { salesService } from '../services/dataProvider';
+import { layawayService, salesService } from '../services/dataProvider';
+import {
+  computeDenominationTotals,
+  computeIndividualShiftSummary,
+  createEmptyDenominationCounts,
+  formatElapsedDuration,
+  isLaggingCashShift,
+  roundCurrency,
+} from '../lib/cashRegister';
 import {
   formatCurrency,
   formatDateInputValue,
@@ -44,6 +54,7 @@ import {
   type CashRegisterShift,
   type Customer,
   type DiscountType,
+  type LayawayPayment,
   type PaymentMethod,
   type Product,
   type Promotion,
@@ -54,6 +65,10 @@ import {
 import { CashRegisterTab } from './CashRegisterTab';
 import { CustomerQuickModal } from './CustomerQuickModal';
 import { DatePickerInput, getLocalIsoDate } from './DatePickerInput';
+import {
+  MxnDenominationCounter,
+  formatDenominationBreakdownText,
+} from './MxnDenominationCounter';
 import { ThermalTicketModal } from './ThermalTicketModal';
 
 function round2(value: number): number {
@@ -164,9 +179,29 @@ export function PosView({
 
   const [cashShifts, setCashShifts] = useState<CashRegisterShift[]>([]);
   const [loadingCashShift, setLoadingCashShift] = useState(true);
+  const [branchLayawayPayments, setBranchLayawayPayments] = useState<LayawayPayment[]>([]);
   const [openingFundInput, setOpeningFundInput] = useState('');
   const [openingShiftSubmitting, setOpeningShiftSubmitting] = useState(false);
   const [openingShiftError, setOpeningShiftError] = useState<string | null>(null);
+
+  // Shift handover (Relevo de Turno) state when other cashiers have open shifts in activeBranch
+  const [openRegisterMode, setOpenRegisterMode] = useState<'parallel' | 'handover'>('parallel');
+  const [selectedHandoverShiftId, setSelectedHandoverShiftId] = useState('');
+  const [handoverDenomCounts, setHandoverDenomCounts] = useState<Record<string, number>>(
+    createEmptyDenominationCounts
+  );
+  const [handoverCountedCashInput, setHandoverCountedCashInput] = useState('');
+  const [handoverExtraNote, setHandoverExtraNote] = useState('');
+  const [handoverSubmitting, setHandoverSubmitting] = useState(false);
+  const [handoverError, setHandoverError] = useState<string | null>(null);
+  const [handoverCompletedInfo, setHandoverCompletedInfo] = useState<{
+    closedShift: CashRegisterShift & { closedLocallyAt?: Date };
+    countedCash: number;
+  } | null>(null);
+  const [printingHandoverShift, setPrintingHandoverShift] = useState<
+    (CashRegisterShift & { closedLocallyAt?: Date }) | null
+  >(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const barcodeRef = useRef<HTMLInputElement>(null);
 
@@ -194,13 +229,47 @@ export function PosView({
     [cashShifts, profile?.id, activeBranch]
   );
 
-  // Subscribe to cash_closures for activeBranch to enforce mandatory open register
+  const otherOpenShiftsInBranch = useMemo(
+    () =>
+      cashShifts.filter(
+        (s) =>
+          s.status === 'open' &&
+          s.branchId === activeBranch &&
+          s.openedByUid !== profile?.id
+      ),
+    [cashShifts, activeBranch, profile?.id]
+  );
+
+  useEffect(() => {
+    if (otherOpenShiftsInBranch.length === 0) {
+      setOpenRegisterMode('parallel');
+      setSelectedHandoverShiftId('');
+      return;
+    }
+    if (!otherOpenShiftsInBranch.some((s) => s.id === selectedHandoverShiftId)) {
+      setSelectedHandoverShiftId(otherOpenShiftsInBranch[0].id);
+    }
+  }, [otherOpenShiftsInBranch, selectedHandoverShiftId]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Subscribe to cash_closures for activeBranch to enforce mandatory open register & detect parallel/handover shifts
   useEffect(() => {
     if (!profile) return;
     setLoadingCashShift(true);
     setCashShifts([]);
     setOpeningFundInput('');
     setOpeningShiftError(null);
+    setOpenRegisterMode('parallel');
+    setSelectedHandoverShiftId('');
+    setHandoverDenomCounts(createEmptyDenominationCounts());
+    setHandoverCountedCashInput('');
+    setHandoverExtraNote('');
+    setHandoverError(null);
+    setHandoverCompletedInfo(null);
 
     const unsub = salesService.subscribeCashShifts(
       activeBranch,
@@ -219,6 +288,16 @@ export function PosView({
       }
     );
 
+    return () => unsub();
+  }, [profile?.id, activeBranch]);
+
+  useEffect(() => {
+    if (!profile) return;
+    const unsub = layawayService.subscribeLayawayPayments(
+      { branchId: activeBranch, limitCount: 250 },
+      setBranchLayawayPayments,
+      (err) => console.error(err)
+    );
     return () => unsub();
   }, [profile?.id, activeBranch]);
 
@@ -871,6 +950,7 @@ export function PosView({
       posTab === 'register' &&
       !completedSale &&
       !completedReturn &&
+      !printingHandoverShift &&
       !showQuickCustomerModal &&
       !cancelSaleTarget &&
       !scannedDetailProduct &&
@@ -1018,6 +1098,7 @@ export function PosView({
         }
       );
       setOpeningFundInput('');
+      setHandoverCompletedInfo(null);
       showScanFeedback(
         'success',
         `Caja abierta (${folio}) con fondo inicial de ${formatCurrency(cleanOpeningFund)}.`
@@ -1028,6 +1109,84 @@ export function PosView({
       );
     } finally {
       setOpeningShiftSubmitting(false);
+    }
+  };
+
+  const handleHandoverCloseShift = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setHandoverError(null);
+
+    const targetShift =
+      otherOpenShiftsInBranch.find((s) => s.id === selectedHandoverShiftId) ||
+      otherOpenShiftsInBranch[0] ||
+      null;
+    if (!targetShift) {
+      setHandoverError('Selecciona la caja abierta que deseas cerrar por relevo de turno.');
+      return;
+    }
+
+    const trimmedCounted = handoverCountedCashInput.trim();
+    const hasCounted = trimmedCounted !== '' && !Number.isNaN(Number(trimmedCounted));
+    const countedCash = hasCounted ? Math.max(0, roundCurrency(Number(trimmedCounted))) : 0;
+    if (!hasCounted || countedCash < 0) {
+      setHandoverError(
+        'Ingresa el efectivo físico contado en la gaveta para realizar el corte por relevo.'
+      );
+      return;
+    }
+
+    const handoverSummary = computeIndividualShiftSummary(targetShift, {
+      sales: recentSales,
+      layawayPayments: branchLayawayPayments,
+      saleReturns,
+    });
+    const rawDiff = roundCurrency(countedCash - handoverSummary.expectedCashTotal);
+    const difference = Math.abs(rawDiff) < 0.01 ? 0 : rawDiff;
+
+    const handoverPrefix = `Cierre por relevo de turno realizado por ${profile.nombreCompleto} (@${profile.usuario})`;
+    const cleanExtra = handoverExtraNote.trim();
+    const finalObs = truncateStr(
+      cleanExtra ? `${handoverPrefix} | ${cleanExtra}` : handoverPrefix,
+      FIELD_LIMITS.OBSERVATIONS_MAX
+    );
+
+    setHandoverSubmitting(true);
+    try {
+      const closedReport = await salesService.closeCashShift(
+        {
+          shift: targetShift,
+          branchId: activeBranch,
+          branchName: getBranchName(activeBranch),
+          summary: handoverSummary,
+          countedCash,
+          difference,
+          observations: finalObs,
+          closureMode: 'handover',
+        },
+        {
+          id: profile.id,
+          nombreCompleto: profile.nombreCompleto,
+          usuario: profile.usuario,
+          sucursalAsignada: profile.sucursalAsignada,
+        }
+      );
+
+      setHandoverCompletedInfo({ closedShift: closedReport, countedCash });
+      setOpeningFundInput(countedCash.toFixed(2));
+      setOpeningShiftError(null);
+      setOpenRegisterMode('parallel');
+      setHandoverDenomCounts(createEmptyDenominationCounts());
+      setHandoverCountedCashInput('');
+      setHandoverExtraNote('');
+      setHandoverError(null);
+    } catch (err) {
+      setHandoverError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo completar el corte por relevo de turno.'
+      );
+    } finally {
+      setHandoverSubmitting(false);
     }
   };
 
@@ -1369,8 +1528,28 @@ export function PosView({
 
   const renderMandatoryOpenShiftCard = () => {
     const branchLabel = getBranchName(activeBranch);
+    const hasOtherOpenShifts = otherOpenShiftsInBranch.length > 0;
+    const selectedHandoverShift =
+      otherOpenShiftsInBranch.find((s) => s.id === selectedHandoverShiftId) ||
+      otherOpenShiftsInBranch[0] ||
+      null;
+    const handoverDenomTotals = computeDenominationTotals(handoverDenomCounts);
+    const handoverTrimmed = handoverCountedCashInput.trim();
+    const hasHandoverCounted =
+      handoverTrimmed !== '' && !Number.isNaN(Number(handoverTrimmed));
+
+    const handleAppendHandoverDenomSummary = () => {
+      const summaryText = formatDenominationBreakdownText(handoverDenomCounts);
+      if (!summaryText) return;
+      setHandoverExtraNote((prev) => {
+        const trimmed = prev.trim();
+        const combined = trimmed ? `${trimmed} | ${summaryText}` : summaryText;
+        return truncateStr(combined, FIELD_LIMITS.OBSERVATIONS_MAX);
+      });
+    };
+
     return (
-      <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-zinc-900 p-6 sm:p-8 shadow-xs max-w-xl mx-auto">
+      <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-zinc-900 p-6 sm:p-8 shadow-xs max-w-2xl mx-auto">
         <div className="space-y-5">
           <div className="flex items-start gap-4">
             <div className="w-12 h-12 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900/60 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
@@ -1382,11 +1561,12 @@ export function PosView({
                   Apertura de Caja Obligatoria
                 </h2>
                 <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                  Caja cerrada
+                  Tu caja cerrada
                 </span>
               </div>
               <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
-                No tienes una caja abierta a tu nombre en <strong className="text-stone-900 dark:text-zinc-100">{branchLabel}</strong>. Abre tu propio turno indicando tu fondo inicial para habilitar cobros, devoluciones y apartados.
+                No tienes una caja abierta a tu nombre en{' '}
+                <strong className="text-stone-900 dark:text-zinc-100">{branchLabel}</strong>. Abre tu propio turno indicando tu fondo inicial para habilitar cobros, devoluciones y apartados.
               </p>
             </div>
           </div>
@@ -1407,54 +1587,334 @@ export function PosView({
             </div>
           </div>
 
-          {openingShiftError && (
-            <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
-              {openingShiftError}
+          {handoverCompletedInfo && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30 p-3.5 text-xs text-emerald-900 dark:text-emerald-200 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>
+                    Relevo completado: turno {handoverCompletedInfo.closedShift.folio} (
+                    {handoverCompletedInfo.closedShift.openedByName}) cerrado correctamente.
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPrintingHandoverShift(handoverCompletedInfo.closedShift)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-zinc-900 text-[11px] font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-950 cursor-pointer"
+                >
+                  <Printer className="w-3 h-3" />
+                  <span>Imprimir corte anterior</span>
+                </button>
+              </div>
+              <p className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90">
+                Se prellenó el efectivo contado ({formatCurrency(handoverCompletedInfo.countedCash)}) como sugerencia para tu fondo inicial. Confirma o ajusta el monto abajo y abre tu turno para comenzar a operar.
+              </p>
             </div>
           )}
 
-          <form onSubmit={handleOpenShift} className="space-y-4">
-            <div>
-              <label
-                htmlFor="pos-opening-fund-input"
-                className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
-              >
-                Fondo Inicial de Caja ($)
-              </label>
-              <div className="relative">
-                <Banknote className="w-4 h-4 text-stone-400 dark:text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  id="pos-opening-fund-input"
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={openingFundInput}
-                  onChange={(e) => {
-                    setOpeningFundInput(e.target.value);
+          {/* Active Branch Open Registers Informative Notice + Parallel vs Handover Choice */}
+          {hasOtherOpenShifts && (
+            <div className="rounded-xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/25 p-4 space-y-3.5">
+              <div className="flex items-start gap-3">
+                <Users className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-xs font-semibold text-sky-950 dark:text-sky-200">
+                    Aviso: ya hay {otherOpenShiftsInBranch.length} caja(s) abierta(s) en {branchLabel}
+                  </p>
+                  <p className="text-[11px] text-sky-800/90 dark:text-sky-300/90">
+                    Puedes abrir tu propia caja en paralelo sin bloquear a tu compañero, o realizar un corte por relevo de turno si estás tomando la misma gaveta.
+                  </p>
+                  <div className="pt-1.5 space-y-1.5">
+                    {otherOpenShiftsInBranch.map((s) => {
+                      const lagging = isLaggingCashShift(s.openedAt, nowMs);
+                      return (
+                        <div
+                          key={s.id}
+                          className="rounded-lg border border-sky-200/80 dark:border-sky-900/50 bg-white/80 dark:bg-zinc-900/80 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                              {s.openedByName}
+                            </span>{' '}
+                            <span className="font-mono-tabular text-[11px] text-stone-500 dark:text-zinc-400">
+                              (@{s.openedByUsuario}) · {s.folio}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-tabular text-stone-600 dark:text-zinc-300">
+                            <span className="inline-flex items-center gap-1">
+                              <Clock className="w-3 h-3 text-sky-600 dark:text-sky-400" />
+                              <span>
+                                Desde {s.openedAt ? formatDateTime(s.openedAt) : 'Recién abierta'} (
+                                {formatElapsedDuration(s.openedAt, nowMs)})
+                              </span>
+                            </span>
+                            {lagging && (
+                              <span className="px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 font-semibold">
+                                Turno rezagado
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenRegisterMode('parallel');
+                    setHandoverError(null);
+                  }}
+                  className={`rounded-lg border p-3 text-left transition-colors cursor-pointer ${
+                    openRegisterMode === 'parallel'
+                      ? 'border-stone-900 bg-stone-900 text-white dark:border-amber-500 dark:bg-zinc-100 dark:text-zinc-900'
+                      : 'border-sky-200 dark:border-sky-900/60 bg-white dark:bg-zinc-900 text-stone-800 dark:text-zinc-200 hover:border-stone-400 dark:hover:border-zinc-700'
+                  }`}
+                >
+                  <p className="text-xs font-semibold">1. Abrir mi caja independiente</p>
+                  <p
+                    className={`text-[11px] mt-0.5 ${
+                      openRegisterMode === 'parallel'
+                        ? 'text-stone-300 dark:text-zinc-600'
+                        : 'text-stone-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    Caja adicional en paralelo sin afectar al otro cajero.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenRegisterMode('handover');
                     setOpeningShiftError(null);
                   }}
-                  placeholder="0.00"
-                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-10 pr-4 py-2.5 text-base font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                  className={`rounded-lg border p-3 text-left transition-colors cursor-pointer ${
+                    openRegisterMode === 'handover'
+                      ? 'border-amber-700 bg-amber-700 text-white dark:border-amber-500 dark:bg-amber-600 dark:text-white'
+                      : 'border-sky-200 dark:border-sky-900/60 bg-white dark:bg-zinc-900 text-stone-800 dark:text-zinc-200 hover:border-amber-400 dark:hover:border-amber-700'
+                  }`}
+                >
+                  <p className="text-xs font-semibold">2. Hacer Corte por Relevo de Turno</p>
+                  <p
+                    className={`text-[11px] mt-0.5 ${
+                      openRegisterMode === 'handover'
+                        ? 'text-amber-100'
+                        : 'text-stone-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    Cuenta la gaveta, cierra el turno anterior y abre el tuyo.
+                  </p>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {openRegisterMode === 'handover' && hasOtherOpenShifts && selectedHandoverShift ? (
+            <form onSubmit={handleHandoverCloseShift} className="space-y-4">
+              {handoverError && (
+                <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+                  {handoverError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5">
+                  Caja abierta a relevar *
+                </label>
+                {otherOpenShiftsInBranch.length === 1 ? (
+                  <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-950 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-stone-900 dark:text-zinc-100">
+                      {selectedHandoverShift.openedByName} (@{selectedHandoverShift.openedByUsuario})
+                    </span>
+                    <span className="font-mono-tabular text-stone-600 dark:text-zinc-400">
+                      {selectedHandoverShift.folio} · Apertura:{' '}
+                      {selectedHandoverShift.openedAt
+                        ? formatDateTime(selectedHandoverShift.openedAt)
+                        : '—'}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {otherOpenShiftsInBranch.map((s) => {
+                      const checked = s.id === selectedHandoverShift.id;
+                      return (
+                        <label
+                          key={s.id}
+                          className={`flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs cursor-pointer transition-colors ${
+                            checked
+                              ? 'border-amber-600 bg-amber-50/70 dark:border-amber-500 dark:bg-amber-950/30'
+                              : 'border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 hover:bg-stone-50 dark:hover:bg-zinc-900'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="radio"
+                              name="handover-shift-select"
+                              value={s.id}
+                              checked={checked}
+                              onChange={() => setSelectedHandoverShiftId(s.id)}
+                              className="accent-amber-700"
+                            />
+                            <span className="font-semibold text-stone-900 dark:text-zinc-100 truncate">
+                              {s.openedByName} (@{s.openedByUsuario})
+                            </span>
+                          </span>
+                          <span className="font-mono-tabular text-[11px] text-stone-500 dark:text-zinc-400 whitespace-nowrap">
+                            {s.folio} · {s.openedAt ? formatDateTime(s.openedAt) : '—'}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <MxnDenominationCounter
+                counts={handoverDenomCounts}
+                hasCountedInput={Boolean(handoverCountedCashInput)}
+                compact
+                subtitle="Cuenta el efectivo físico que recibes en la gaveta"
+                onChange={(nextCounts, nextTotal) => {
+                  setHandoverDenomCounts(nextCounts);
+                  setHandoverCountedCashInput(nextTotal.toFixed(2));
+                  setHandoverError(null);
+                }}
+                onClear={() => setHandoverCountedCashInput('')}
+              />
+
+              <div>
+                <label
+                  htmlFor="pos-handover-counted-input"
+                  className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
+                >
+                  Efectivo físico recibido en gaveta (MXN) *
+                </label>
+                <div className="relative">
+                  <Banknote className="w-4 h-4 text-stone-400 dark:text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="pos-handover-counted-input"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    required
+                    value={handoverCountedCashInput}
+                    onChange={(e) => {
+                      setHandoverCountedCashInput(e.target.value);
+                      setHandoverError(null);
+                    }}
+                    placeholder="0.00"
+                    className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-10 pr-4 py-2.5 text-base font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                  />
+                </div>
+                <p className="text-[11px] text-stone-500 dark:text-zinc-400 mt-1.5">
+                  Al confirmar, el sistema calculará y guardará la diferencia contra el corte de{' '}
+                  <strong className="text-stone-700 dark:text-zinc-300">
+                    {selectedHandoverShift.openedByName}
+                  </strong>{' '}
+                  anotando: «Cierre por relevo de turno realizado por {profile.nombreCompleto}».
+                </p>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label
+                    htmlFor="pos-handover-notes"
+                    className="block text-xs font-medium text-stone-700 dark:text-zinc-300"
+                  >
+                    Notas adicionales del relevo (opcional)
+                  </label>
+                  {handoverDenomTotals.totalUnits > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleAppendHandoverDenomSummary}
+                      className="text-[11px] font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer whitespace-nowrap"
+                    >
+                      Añadir desglose a notas
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="pos-handover-notes"
+                  type="text"
+                  maxLength={240}
+                  value={handoverExtraNote}
+                  onChange={(e) => setHandoverExtraNote(e.target.value)}
+                  placeholder="Ej. Gaveta recibida con cambio completo..."
+                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3.5 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
                 />
               </div>
-              <p className="text-[11px] text-stone-500 dark:text-zinc-400 mt-1.5">
-                Se registrará el folio de apertura y se sumará al efectivo esperado al realizar el corte de caja.
-              </p>
-            </div>
 
-            <button
-              type="submit"
-              disabled={openingShiftSubmitting}
-              className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
-            >
-              <Unlock className="w-4 h-4" />
-              <span>
-                {openingShiftSubmitting
-                  ? 'Abriendo caja...'
-                  : 'Abrir Caja y Comenzar a Operar'}
-              </span>
-            </button>
-          </form>
+              <button
+                type="submit"
+                disabled={handoverSubmitting || !hasHandoverCounted}
+                className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-lg bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <ArrowRightLeft className="w-4 h-4" />
+                <span>
+                  {handoverSubmitting
+                    ? 'Cerrando turno anterior por relevo...'
+                    : 'Cerrar Turno Anterior por Relevo y Continuar'}
+                </span>
+              </button>
+            </form>
+          ) : (
+            <>
+              {openingShiftError && (
+                <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+                  {openingShiftError}
+                </div>
+              )}
+
+              <form onSubmit={handleOpenShift} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="pos-opening-fund-input"
+                    className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
+                  >
+                    Fondo Inicial de Caja ($)
+                  </label>
+                  <div className="relative">
+                    <Banknote className="w-4 h-4 text-stone-400 dark:text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="pos-opening-fund-input"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={openingFundInput}
+                      onChange={(e) => {
+                        setOpeningFundInput(e.target.value);
+                        setOpeningShiftError(null);
+                      }}
+                      placeholder="0.00"
+                      className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-10 pr-4 py-2.5 text-base font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                    />
+                  </div>
+                  <p className="text-[11px] text-stone-500 dark:text-zinc-400 mt-1.5">
+                    Se registrará tu folio de apertura individual y se sumará a tu efectivo esperado al realizar el corte de caja.
+                  </p>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={openingShiftSubmitting}
+                  className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-lg bg-stone-900 text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 text-sm font-medium transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <Unlock className="w-4 h-4" />
+                  <span>
+                    {openingShiftSubmitting
+                      ? 'Abriendo caja...'
+                      : hasOtherOpenShifts
+                        ? 'Abrir mi caja independiente y operar'
+                        : 'Abrir Caja y Comenzar a Operar'}
+                  </span>
+                </button>
+              </form>
+            </>
+          )}
         </div>
       </div>
     );
@@ -1465,7 +1925,9 @@ export function PosView({
       {/* Header & Branch Selector (hidden on print when any ticket/closure print modal is open) */}
       <div
         className={`flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 ${
-          completedSale || completedReturn || isPrintingClosure ? 'no-print' : ''
+          completedSale || completedReturn || isPrintingClosure || printingHandoverShift
+            ? 'no-print'
+            : ''
         }`}
       >
         <div>
@@ -1599,7 +2061,13 @@ export function PosView({
           onGoToRegister={() => setPosTab('register')}
         />
       ) : (
-        <div className={completedSale || completedReturn ? 'space-y-6 no-print' : 'space-y-6'}>
+        <div
+          className={
+            completedSale || completedReturn || printingHandoverShift
+              ? 'space-y-6 no-print'
+              : 'space-y-6'
+          }
+        >
           {posTab === 'returns' ? (
             loadingCashShift ? (
               renderCashShiftLoading()
@@ -3436,6 +3904,15 @@ export function PosView({
           document={{ type: 'sale_return', saleReturn: completedReturn }}
           closeLabel="Cerrar"
           onClose={() => setCompletedReturn(null)}
+        />
+      )}
+
+      {/* Thermal Printable Handover Cash Closure Receipt Modal */}
+      {printingHandoverShift && (
+        <ThermalTicketModal
+          document={{ type: 'cash_closure', shift: printingHandoverShift }}
+          closeLabel="Cerrar"
+          onClose={() => setPrintingHandoverShift(null)}
         />
       )}
 

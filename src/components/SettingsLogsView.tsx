@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Barcode,
+  CheckCircle2,
   ClipboardList,
+  Clock,
   Globe,
   Image as ImageIcon,
   LogOut,
@@ -11,15 +14,33 @@ import {
   RotateCcw,
   Save,
   ScanBarcode,
+  ShieldCheck,
   Sun,
   Trash2,
   Upload,
+  Users,
+  X,
 } from 'lucide-react';
-import { authService, logService } from '../services/dataProvider';
 import {
+  authService,
+  layawayService,
+  logService,
+  salesService,
+} from '../services/dataProvider';
+import {
+  computeDenominationTotals,
+  computeIndividualShiftSummary,
+  createEmptyDenominationCounts,
+  formatElapsedDuration,
+  isLaggingCashShift,
+  roundCurrency,
+} from '../lib/cashRegister';
+import {
+  formatCurrency,
   formatDateInputValue,
   formatDateTime,
   getInitials,
+  toMillis,
   truncateStr,
 } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
@@ -37,9 +58,17 @@ import {
   USER_ROLE_LABELS,
   type ActionType,
   type AuditLog,
+  type CashRegisterShift,
+  type LayawayPayment,
   type OperatingScope,
   type Product,
+  type Sale,
+  type SaleReturn,
 } from '../types/boutique';
+import {
+  MxnDenominationCounter,
+  formatDenominationBreakdownText,
+} from './MxnDenominationCounter';
 import { ThermalTicketModal } from './ThermalTicketModal';
 import { BarcodeModal } from './BarcodeModal';
 import {
@@ -47,6 +76,11 @@ import {
   getLocalIsoDate,
   getMonthStartIsoDate,
 } from './DatePickerInput';
+
+type PrintableShift = CashRegisterShift & {
+  openedLocallyAt?: Date;
+  closedLocallyAt?: Date;
+};
 
 export function SettingsLogsView() {
   const {
@@ -64,6 +98,9 @@ export function SettingsLogsView() {
 
   const isAdmin = profile?.rol === 'admin';
   const isGeneralScope = operatingScope === 'general';
+  const [activeSettingsTab, setActiveSettingsTab] = useState<'general' | 'open_registers'>(
+    'general'
+  );
   const [savingScope, setSavingScope] = useState(false);
 
   // Test hardware print modals
@@ -90,6 +127,27 @@ export function SettingsLogsView() {
   const [filterDateFrom, setFilterDateFrom] = useState('');
   const [filterDateTo, setFilterDateTo] = useState('');
 
+  // Open Cash Registers Monitor state (Admin only)
+  const [allCashShifts, setAllCashShifts] = useState<CashRegisterShift[]>([]);
+  const [loadingAllShifts, setLoadingAllShifts] = useState(false);
+  const [allSales, setAllSales] = useState<Sale[]>([]);
+  const [allLayawayPayments, setAllLayawayPayments] = useState<LayawayPayment[]>([]);
+  const [allSaleReturns, setAllSaleReturns] = useState<SaleReturn[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [adminClosingShift, setAdminClosingShift] = useState<CashRegisterShift | null>(null);
+  const [adminDenomCounts, setAdminDenomCounts] = useState<Record<string, number>>(
+    createEmptyDenominationCounts
+  );
+  const [adminCountedCashInput, setAdminCountedCashInput] = useState('');
+  const [adminObservations, setAdminObservations] = useState('');
+  const [adminClosingError, setAdminClosingError] = useState<string | null>(null);
+  const [adminClosingSubmitting, setAdminClosingSubmitting] = useState(false);
+  const [openRegistersFeedback, setOpenRegistersFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [printingClosureShift, setPrintingClosureShift] = useState<PrintableShift | null>(null);
+
   useEffect(() => {
     if (isBrandingDirty) return;
     setCompanyNameInput(branding.companyName);
@@ -97,7 +155,10 @@ export function SettingsLogsView() {
   }, [branding.companyName, branding.companyLogoUrl, isBrandingDirty]);
 
   useEffect(() => {
-    if (!isAdmin) return;
+    if (!isAdmin) {
+      setActiveSettingsTab('general');
+      return;
+    }
     setFilterBranch(operatingScope === 'general' ? 'all' : operatingScope);
   }, [isAdmin, operatingScope]);
 
@@ -117,6 +178,74 @@ export function SettingsLogsView() {
     );
     return () => unsub();
   }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    setLoadingAllShifts(true);
+
+    const unsubShifts = salesService.subscribeCashShifts(
+      'all',
+      (list) => {
+        const sorted = [...list].sort(
+          (a, b) => (toMillis(b.openedAt) || Date.now()) - (toMillis(a.openedAt) || Date.now())
+        );
+        setAllCashShifts(sorted);
+        setLoadingAllShifts(false);
+      },
+      (err) => {
+        setLoadingAllShifts(false);
+        console.error(err);
+      }
+    );
+    const unsubSales = salesService.subscribeSales(
+      { limitCount: 250 },
+      setAllSales,
+      (err) => console.error(err)
+    );
+    const unsubPayments = layawayService.subscribeLayawayPayments(
+      { limitCount: 250 },
+      setAllLayawayPayments,
+      (err) => console.error(err)
+    );
+    const unsubReturns = salesService.subscribeSaleReturns(
+      { limitCount: 250 },
+      setAllSaleReturns,
+      (err) => console.error(err)
+    );
+
+    return () => {
+      unsubShifts();
+      unsubSales();
+      unsubPayments();
+      unsubReturns();
+    };
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60000);
+    return () => window.clearInterval(timer);
+  }, [isAdmin]);
+
+  const activeOpenShifts = useMemo(
+    () => (isAdmin ? allCashShifts.filter((s) => s.status === 'open') : []),
+    [allCashShifts, isAdmin]
+  );
+
+  const adminClosingSummary = useMemo(
+    () =>
+      computeIndividualShiftSummary(adminClosingShift, {
+        sales: allSales,
+        layawayPayments: allLayawayPayments,
+        saleReturns: allSaleReturns,
+      }),
+    [adminClosingShift, allSales, allLayawayPayments, allSaleReturns]
+  );
+
+  const adminDenomTotals = useMemo(
+    () => computeDenominationTotals(adminDenomCounts),
+    [adminDenomCounts]
+  );
 
   const getLogUserIdentifier = (log: AuditLog): string =>
     log.userUsuario || log.userEmail || log.userUid || 'sistema';
@@ -294,17 +423,197 @@ export function SettingsLogsView() {
     createdByUid: profile.id,
   };
 
+  const adminCountedTrimmed = adminCountedCashInput.trim();
+  const hasAdminCountedCash =
+    adminCountedTrimmed !== '' && !Number.isNaN(Number(adminCountedTrimmed));
+  const adminCountedCash = hasAdminCountedCash
+    ? Math.max(0, roundCurrency(Number(adminCountedTrimmed)))
+    : 0;
+  const adminRawDiff = hasAdminCountedCash
+    ? roundCurrency(adminCountedCash - adminClosingSummary.expectedCashTotal)
+    : 0;
+  const adminDifference = Math.abs(adminRawDiff) < 0.01 ? 0 : adminRawDiff;
+
+  const handleOpenAdminCloseModal = (targetShift: CashRegisterShift) => {
+    setAdminClosingShift(targetShift);
+    setAdminDenomCounts(createEmptyDenominationCounts());
+    setAdminCountedCashInput('');
+    setAdminObservations('');
+    setAdminClosingError(null);
+  };
+
+  const handleAppendAdminDenomSummary = () => {
+    const summaryText = formatDenominationBreakdownText(adminDenomCounts);
+    if (!summaryText) return;
+    setAdminObservations((prev) => {
+      const trimmed = prev.trim();
+      const combined = trimmed ? `${trimmed} | ${summaryText}` : summaryText;
+      return truncateStr(combined, FIELD_LIMITS.OBSERVATIONS_MAX);
+    });
+  };
+
+  const handleConfirmAdminCloseShift = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin || !adminClosingShift) return;
+    setAdminClosingError(null);
+    setOpenRegistersFeedback(null);
+
+    if (!hasAdminCountedCash || adminCountedCash < 0) {
+      setAdminClosingError(
+        'Ingresa el efectivo físico contado en el cajón para ejecutar el arqueo administrativo.'
+      );
+      return;
+    }
+
+    const cleanObs = truncateStr(adminObservations.trim(), FIELD_LIMITS.OBSERVATIONS_MAX);
+    if (!cleanObs) {
+      setAdminClosingError(
+        'Las observaciones del cierre administrativo son obligatorias (indica el motivo del cierre).'
+      );
+      return;
+    }
+
+    const diffLabel =
+      adminDifference === 0
+        ? 'Cuadre exacto ($0.00)'
+        : adminDifference > 0
+          ? `Sobrante de ${formatCurrency(adminDifference)}`
+          : `Faltante de ${formatCurrency(Math.abs(adminDifference))}`;
+
+    setAdminClosingSubmitting(true);
+    try {
+      const completedReport = await salesService.closeCashShift(
+        {
+          shift: adminClosingShift,
+          branchId: adminClosingShift.branchId,
+          branchName:
+            adminClosingShift.branchName || getBranchName(adminClosingShift.branchId),
+          summary: adminClosingSummary,
+          countedCash: adminCountedCash,
+          difference: adminDifference,
+          observations: cleanObs,
+          closureMode: 'admin',
+        },
+        {
+          id: profile.id,
+          nombreCompleto: profile.nombreCompleto,
+          usuario: profile.usuario,
+          sucursalAsignada: profile.sucursalAsignada,
+        }
+      );
+
+      const closedFolio = adminClosingShift.folio;
+      const closedOwner = adminClosingShift.openedByName;
+      setAdminClosingShift(null);
+      setAdminDenomCounts(createEmptyDenominationCounts());
+      setAdminCountedCashInput('');
+      setAdminObservations('');
+      setAdminClosingError(null);
+      setPrintingClosureShift(completedReport);
+      setOpenRegistersFeedback({
+        type: 'success',
+        text: `Cierre administrativo ${closedFolio} (turno de ${closedOwner}) guardado (${diffLabel}).`,
+      });
+    } catch (err) {
+      setAdminClosingError(
+        err instanceof Error ? err.message : 'No se pudo completar el cierre administrativo.'
+      );
+    } finally {
+      setAdminClosingSubmitting(false);
+    }
+  };
+
+  const renderDiffStatus = (diffVal: number) => {
+    if (Math.abs(diffVal) < 0.01) {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-semibold">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>Cuadre exacto</span>
+        </span>
+      );
+    }
+    if (diffVal > 0) {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-400 font-semibold">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>Sobrante (+{formatCurrency(diffVal)})</span>
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1.5 text-red-700 dark:text-red-400 font-semibold">
+        <AlertTriangle className="w-4 h-4 shrink-0" />
+        <span>Faltante (-{formatCurrency(Math.abs(diffVal))})</span>
+      </span>
+    );
+  };
+
+  const laggingOpenCount = activeOpenShifts.filter((s) =>
+    isLaggingCashShift(s.openedAt, nowMs)
+  ).length;
+
   return (
     <div className="space-y-8">
-      <div className={showTestTicket || showTestLabel ? 'space-y-8 no-print' : 'space-y-8'}>
-      <div>
-        <h1 className="text-2xl font-semibold text-stone-900 dark:text-zinc-100 tracking-tight">
-          Configuración y Bitácora
-        </h1>
-        <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
-          Preferencias de tu perfil, identidad de la boutique y registro de auditoría.
-        </p>
-      </div>
+      <div
+        className={
+          showTestTicket || showTestLabel || printingClosureShift
+            ? 'space-y-8 no-print'
+            : 'space-y-8'
+        }
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div>
+            <h1 className="text-2xl font-semibold text-stone-900 dark:text-zinc-100 tracking-tight">
+              {isAdmin ? 'Configuración y Bitácora' : 'Cuenta y Preferencias'}
+            </h1>
+            <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
+              {isAdmin
+                ? 'Preferencias del sistema, identidad de la boutique, monitoreo de cajas abiertas y bitácora de auditoría.'
+                : 'Preferencias de tu perfil, tema visual y hardware de caja local.'}
+            </p>
+          </div>
+
+          {isAdmin && (
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-stone-100 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 self-start lg:self-auto">
+              <button
+                type="button"
+                onClick={() => setActiveSettingsTab('general')}
+                className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeSettingsTab === 'general'
+                    ? 'bg-white dark:bg-zinc-800 text-stone-900 dark:text-zinc-100 shadow-xs'
+                    : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-200'
+                }`}
+              >
+                Configuración y Bitácora
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSettingsTab('open_registers')}
+                className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeSettingsTab === 'open_registers'
+                    ? 'bg-white dark:bg-zinc-800 text-stone-900 dark:text-zinc-100 shadow-xs'
+                    : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-200'
+                }`}
+              >
+                <span>Cajas Abiertas</span>
+                <span
+                  className={`font-mono-tabular px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                    laggingOpenCount > 0
+                      ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                      : activeOpenShifts.length > 0
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : 'bg-stone-200 text-stone-700 dark:bg-zinc-800 dark:text-zinc-300'
+                  }`}
+                >
+                  {activeOpenShifts.length}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+
+      {(!isAdmin || activeSettingsTab === 'general') && (
+        <>
 
       {/* User Preferences & Account Section */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1033,7 +1342,400 @@ export function SettingsLogsView() {
           )}
         </section>
       )}
+        </>
+      )}
+
+      {/* Admin Exclusive Tab: Cajas Abiertas (Todas las Sucursales) */}
+      {isAdmin && activeSettingsTab === 'open_registers' && (
+        <section className="space-y-5">
+          {openRegistersFeedback && (
+            <div
+              className={`rounded-lg border px-4 py-3 text-xs ${
+                openRegistersFeedback.type === 'success'
+                  ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                  : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300'
+              }`}
+            >
+              {openRegistersFeedback.text}
+            </div>
+          )}
+
+          <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
+            <div className="px-6 py-4 border-b border-stone-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Users className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0" />
+                <div>
+                  <h2 className="text-base font-semibold text-stone-900 dark:text-zinc-100">
+                    Cajas Abiertas en Turno (Todas las Sucursales)
+                  </h2>
+                  <p className="text-xs text-stone-500 dark:text-zinc-400">
+                    Supervisión global en tiempo real de todos los turnos activos. Los turnos con más de 12 horas o de un día anterior se marcan como rezagados.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {laggingOpenCount > 0 && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs font-semibold text-red-700 dark:text-red-300 font-mono-tabular">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>{laggingOpenCount} turno(s) rezagado(s)</span>
+                  </span>
+                )}
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-xs font-mono-tabular font-semibold text-emerald-800 dark:text-emerald-300">
+                  {activeOpenShifts.length} caja(s) abierta(s)
+                </span>
+              </div>
+            </div>
+
+            {loadingAllShifts ? (
+              <div className="p-6 space-y-3">
+                {[1, 2, 3].map((i) => (
+                  <div
+                    key={i}
+                    className="h-12 rounded-md bg-stone-100 dark:bg-zinc-800 animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : activeOpenShifts.length === 0 ? (
+              <div className="px-6 py-12 text-center text-sm text-stone-500 dark:text-zinc-400">
+                No hay ninguna caja abierta en este momento en ninguna sucursal.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-xs font-medium text-stone-500 dark:text-zinc-400">
+                      <th className="py-3 px-4 whitespace-nowrap">Usuario responsable</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Sucursal</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Fecha y hora de apertura</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Tiempo transcurrido</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Fondo inicial</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">
+                        Total esperado acumulado
+                      </th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Acción</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80">
+                    {activeOpenShifts.map((shift) => {
+                      const liveSum = computeIndividualShiftSummary(shift, {
+                        sales: allSales,
+                        layawayPayments: allLayawayPayments,
+                        saleReturns: allSaleReturns,
+                      });
+                      const isOwnShift = shift.openedByUid === profile.id;
+                      const isLagging = isLaggingCashShift(shift.openedAt, nowMs);
+                      const elapsedLabel = formatElapsedDuration(shift.openedAt, nowMs);
+                      const opsCount =
+                        liveSum.directSalesCount +
+                        liveSum.layawayPaymentsCount +
+                        liveSum.returnsCount;
+
+                      return (
+                        <tr
+                          key={shift.id}
+                          className={`transition-colors ${
+                            isLagging
+                              ? 'bg-red-50/30 hover:bg-red-50/60 dark:bg-red-950/10 dark:hover:bg-red-950/20'
+                              : 'hover:bg-stone-50/80 dark:hover:bg-zinc-800/40'
+                          }`}
+                        >
+                          <td className="py-3.5 px-4">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium text-stone-900 dark:text-zinc-100">
+                                {shift.openedByName}
+                              </span>
+                              {isOwnShift && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-[10px] font-semibold text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
+                                  Tu turno
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono-tabular text-stone-500 dark:text-zinc-400">
+                              @{shift.openedByUsuario || 'usuario'} · {shift.folio}
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 text-stone-700 dark:text-zinc-300 whitespace-nowrap">
+                            {shift.branchName || getBranchName(shift.branchId)}
+                          </td>
+                          <td className="py-3.5 px-4 font-mono-tabular text-xs text-stone-600 dark:text-zinc-400 whitespace-nowrap">
+                            {shift.openedAt ? formatDateTime(shift.openedAt) : 'Sincronizando...'}
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1 font-mono-tabular text-xs font-medium ${
+                                  isLagging
+                                    ? 'text-red-700 dark:text-red-400'
+                                    : 'text-stone-700 dark:text-zinc-300'
+                                }`}
+                              >
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>{elapsedLabel}</span>
+                              </span>
+                              {isLagging && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/50 text-[11px] font-semibold text-red-700 dark:text-red-300">
+                                  Turno rezagado
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono-tabular text-stone-800 dark:text-zinc-200 whitespace-nowrap">
+                            {formatCurrency(shift.openingFund)}
+                          </td>
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                            <div className="font-mono-tabular font-semibold text-emerald-700 dark:text-emerald-400">
+                              {formatCurrency(liveSum.expectedCashTotal)}
+                            </div>
+                            <div className="text-[11px] font-mono-tabular text-stone-500 dark:text-zinc-400">
+                              Ingresos: {formatCurrency(liveSum.grandTotalIncome)} · {opsCount} op(s)
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAdminCloseModal(shift)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 text-xs font-medium text-amber-900 dark:text-amber-300 transition-colors cursor-pointer"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              <span>Cerrar Caja (Arqueo Administrativo)</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
       </div>
+
+      {/* Administrative Cash Closure Modal (Admin Only) */}
+      {isAdmin && adminClosingShift && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 no-print"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Arqueo administrativo ${adminClosingShift.folio}`}
+        >
+          <div className="w-full max-w-2xl rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-2xl max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-stone-200 dark:border-zinc-800">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-semibold text-stone-900 dark:text-zinc-100">
+                    Cerrar Caja (Arqueo Administrativo) ·{' '}
+                    <span className="font-mono-tabular">{adminClosingShift.folio}</span>
+                  </h3>
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900/60 text-amber-800 dark:text-amber-300">
+                    {adminClosingShift.branchName || getBranchName(adminClosingShift.branchId)}
+                  </span>
+                  {isLaggingCashShift(adminClosingShift.openedAt, nowMs) && (
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300">
+                      Turno rezagado
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-stone-500 dark:text-zinc-400 mt-1">
+                  Cajero:{' '}
+                  <strong className="text-stone-800 dark:text-zinc-200">
+                    {adminClosingShift.openedByName}
+                  </strong>{' '}
+                  (@{adminClosingShift.openedByUsuario}) · Apertura:{' '}
+                  {adminClosingShift.openedAt ? formatDateTime(adminClosingShift.openedAt) : '—'} (
+                  {formatElapsedDuration(adminClosingShift.openedAt, nowMs)})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdminClosingShift(null)}
+                className="p-1.5 rounded-lg text-stone-500 hover:text-stone-900 hover:bg-stone-100 dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                aria-label="Cancelar cierre administrativo"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleConfirmAdminCloseShift}
+              className="p-6 space-y-4 overflow-y-auto"
+            >
+              {adminClosingError && (
+                <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+                  {adminClosingError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
+                  <span className="block text-[11px] text-stone-500 dark:text-zinc-400">
+                    Fondo inicial
+                  </span>
+                  <span className="mt-1 block font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100">
+                    {formatCurrency(adminClosingShift.openingFund)}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 p-3">
+                  <span className="block text-[11px] text-emerald-800 dark:text-emerald-300 font-medium">
+                    Efectivo esperado
+                  </span>
+                  <span className="mt-1 block font-mono-tabular font-bold text-stone-900 dark:text-zinc-100">
+                    {formatCurrency(adminClosingSummary.expectedCashTotal)}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
+                  <span className="block text-[11px] text-stone-500 dark:text-zinc-400">
+                    Tarjeta / Transf.
+                  </span>
+                  <span className="mt-1 block font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100">
+                    {formatCurrency(
+                      roundCurrency(
+                        adminClosingSummary.totalCard + adminClosingSummary.totalTransfer
+                      )
+                    )}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 p-3">
+                  <span className="block text-[11px] text-amber-800 dark:text-amber-300">
+                    Ingresos del turno
+                  </span>
+                  <span className="mt-1 block font-mono-tabular font-bold text-stone-900 dark:text-zinc-100">
+                    {formatCurrency(adminClosingSummary.grandTotalIncome)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/50 dark:bg-zinc-950/40 px-3.5 py-2.5 text-xs text-stone-600 dark:text-zinc-400 flex flex-wrap gap-x-4 gap-y-1 font-mono-tabular">
+                <span>
+                  Ventas: {adminClosingSummary.directSalesCount} (
+                  {formatCurrency(adminClosingSummary.directSalesTotal)})
+                </span>
+                <span>
+                  Abonos: {adminClosingSummary.layawayPaymentsCount} (
+                  {formatCurrency(adminClosingSummary.layawayTotal)})
+                </span>
+                <span>
+                  Dev.: {adminClosingSummary.returnsCount} (
+                  {formatCurrency(adminClosingSummary.returnsTotal)})
+                </span>
+              </div>
+
+              <MxnDenominationCounter
+                counts={adminDenomCounts}
+                hasCountedInput={Boolean(adminCountedCashInput)}
+                compact
+                onChange={(nextCounts, nextTotal) => {
+                  setAdminDenomCounts(nextCounts);
+                  setAdminCountedCashInput(nextTotal.toFixed(2));
+                  setAdminClosingError(null);
+                }}
+                onClear={() => setAdminCountedCashInput('')}
+              />
+
+              <div>
+                <label
+                  htmlFor="admin-counted-cash-input"
+                  className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
+                >
+                  Efectivo físico contado (MXN) *
+                </label>
+                <input
+                  id="admin-counted-cash-input"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  required
+                  value={adminCountedCashInput}
+                  onChange={(e) => {
+                    setAdminCountedCashInput(e.target.value);
+                    setAdminClosingError(null);
+                  }}
+                  placeholder="0.00"
+                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3.5 py-2.5 text-base font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                />
+              </div>
+
+              {hasAdminCountedCash && (
+                <div
+                  className={`rounded-lg border px-3.5 py-3 text-xs flex items-center justify-between ${
+                    adminDifference === 0
+                      ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30'
+                      : adminDifference > 0
+                        ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30'
+                        : 'border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30'
+                  }`}
+                >
+                  <span className="text-stone-700 dark:text-zinc-300 font-medium">
+                    Comparativo vs. efectivo esperado ({formatCurrency(adminClosingSummary.expectedCashTotal)})
+                  </span>
+                  <span className="font-mono-tabular">{renderDiffStatus(adminDifference)}</span>
+                </div>
+              )}
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label
+                    htmlFor="admin-closure-observations"
+                    className="block text-xs font-medium text-stone-700 dark:text-zinc-300"
+                  >
+                    Observaciones del cierre administrativo *
+                  </label>
+                  {adminDenomTotals.totalUnits > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleAppendAdminDenomSummary}
+                      className="text-[11px] font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer whitespace-nowrap"
+                    >
+                      Añadir desglose a observaciones
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  id="admin-closure-observations"
+                  rows={2}
+                  required
+                  maxLength={FIELD_LIMITS.OBSERVATIONS_MAX}
+                  value={adminObservations}
+                  onChange={(e) => {
+                    setAdminObservations(e.target.value);
+                    setAdminClosingError(null);
+                  }}
+                  placeholder="Obligatorio: indica el motivo del cierre administrativo (ej. Cajero olvidó cerrar turno anterior, conteo validado en gaveta...)"
+                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setAdminClosingShift(null)}
+                  className="px-4 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs sm:text-sm font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    adminClosingSubmitting ||
+                    !hasAdminCountedCash ||
+                    !adminObservations.trim()
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-xs sm:text-sm font-medium disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>
+                    {adminClosingSubmitting
+                      ? 'Cerrando turno...'
+                      : 'Confirmar Cierre Administrativo'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {showTestTicket && (
         <ThermalTicketModal
@@ -1053,6 +1755,13 @@ export function SettingsLogsView() {
           initialCopies={1}
           isTestLabel
           onClose={() => setShowTestLabel(false)}
+        />
+      )}
+
+      {printingClosureShift && (
+        <ThermalTicketModal
+          document={{ type: 'cash_closure', shift: printingClosureShift }}
+          onClose={() => setPrintingClosureShift(null)}
         />
       )}
     </div>

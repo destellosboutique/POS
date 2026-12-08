@@ -5,27 +5,24 @@ import {
   Banknote,
   Calculator,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Clock,
-  Coins,
   CreditCard,
   Eye,
   History,
   Lock,
-  Minus,
-  Plus,
   Printer,
-  RotateCcw,
-  ShieldCheck,
-  Users,
   X,
 } from 'lucide-react';
 import { layawayService, salesService } from '../services/dataProvider';
 import {
+  computeDenominationTotals,
+  computeIndividualShiftSummary,
+  createEmptyDenominationCounts,
+  roundCurrency,
+} from '../lib/cashRegister';
+import {
   formatCurrency,
   formatDateTime,
-  getSalePaymentBreakdown,
   toMillis,
   truncateStr,
 } from '../lib/utils';
@@ -38,6 +35,10 @@ import {
   type Sale,
   type SaleReturn,
 } from '../types/boutique';
+import {
+  MxnDenominationCounter,
+  formatDenominationBreakdownText,
+} from './MxnDenominationCounter';
 import { ThermalTicketModal } from './ThermalTicketModal';
 
 interface CashRegisterTabProps {
@@ -51,44 +52,6 @@ type PrintableShift = CashRegisterShift & {
   openedLocallyAt?: Date;
   closedLocallyAt?: Date;
 };
-
-function round2(val: number): number {
-  return Number((Number.isFinite(val) ? val : 0).toFixed(2));
-}
-
-interface CashDenomination {
-  key: string;
-  label: string;
-  shortLabel: string;
-  value: number;
-  kind: 'bill' | 'coin';
-}
-
-const MXN_DENOMINATIONS: CashDenomination[] = [
-  { key: 'bill_1000', label: 'Billete $1,000', shortLabel: '$1,000', value: 1000, kind: 'bill' },
-  { key: 'bill_500', label: 'Billete $500', shortLabel: '$500', value: 500, kind: 'bill' },
-  { key: 'bill_200', label: 'Billete $200', shortLabel: '$200', value: 200, kind: 'bill' },
-  { key: 'bill_100', label: 'Billete $100', shortLabel: '$100', value: 100, kind: 'bill' },
-  { key: 'bill_50', label: 'Billete $50', shortLabel: '$50', value: 50, kind: 'bill' },
-  { key: 'bill_20', label: 'Billete $20', shortLabel: '$20', value: 20, kind: 'bill' },
-  { key: 'coin_20', label: 'Moneda $20', shortLabel: '$20', value: 20, kind: 'coin' },
-  { key: 'coin_10', label: 'Moneda $10', shortLabel: '$10', value: 10, kind: 'coin' },
-  { key: 'coin_5', label: 'Moneda $5', shortLabel: '$5', value: 5, kind: 'coin' },
-  { key: 'coin_2', label: 'Moneda $2', shortLabel: '$2', value: 2, kind: 'coin' },
-  { key: 'coin_1', label: 'Moneda $1', shortLabel: '$1', value: 1, kind: 'coin' },
-  { key: 'coin_050', label: 'Moneda $0.50', shortLabel: '$0.50', value: 0.5, kind: 'coin' },
-];
-
-const BILL_DENOMINATIONS = MXN_DENOMINATIONS.filter((d) => d.kind === 'bill');
-const COIN_DENOMINATIONS = MXN_DENOMINATIONS.filter((d) => d.kind === 'coin');
-
-function createEmptyDenominationCounts(): Record<string, number> {
-  const counts: Record<string, number> = {};
-  for (const d of MXN_DENOMINATIONS) {
-    counts[d.key] = 0;
-  }
-  return counts;
-}
 
 export function CashRegisterTab({
   activeBranch,
@@ -109,7 +72,6 @@ export function CashRegisterTab({
   const [countedCashInput, setCountedCashInput] = useState('');
   const [observations, setObservations] = useState('');
   const [closingSubmitting, setClosingSubmitting] = useState(false);
-  const [showDenominationCounter, setShowDenominationCounter] = useState(true);
   const [denominationCounts, setDenominationCounts] = useState<Record<string, number>>(
     createEmptyDenominationCounts
   );
@@ -121,10 +83,6 @@ export function CashRegisterTab({
 
   const [printingShift, setPrintingShift] = useState<PrintableShift | null>(null);
   const [inspectedShift, setInspectedShift] = useState<CashRegisterShift | null>(null);
-  const [adminClosingShift, setAdminClosingShift] = useState<CashRegisterShift | null>(null);
-  const [adminCountedCashInput, setAdminCountedCashInput] = useState('');
-  const [adminObservations, setAdminObservations] = useState('');
-  const [adminClosingSubmitting, setAdminClosingSubmitting] = useState(false);
 
   useEffect(() => {
     onPrintingChange?.(Boolean(printingShift));
@@ -133,13 +91,13 @@ export function CashRegisterTab({
     };
   }, [printingShift, onPrintingChange]);
 
-  // Subscribe to cash_registers (admin sees all branches' open shifts + history; seller sees only own open shift)
+  // Subscribe to cash_registers for activeBranch (own open shift + closed history for admin)
   useEffect(() => {
     if (!profile) return;
     setLoadingShifts(true);
 
     const unsub = salesService.subscribeCashShifts(
-      isAdmin ? 'all' : activeBranch,
+      activeBranch,
       (list) => {
         const sorted = [...list].sort((a, b) => {
           const ta = toMillis(a.openedAt) || Date.now();
@@ -156,15 +114,14 @@ export function CashRegisterTab({
     );
 
     return () => unsub();
-  }, [profile?.id, activeBranch, isAdmin]);
+  }, [profile?.id, activeBranch]);
 
-  // Subscribe to layaway_payments (admin loads across branches for live monitor; seller only activeBranch)
   useEffect(() => {
     if (!profile) return;
     setLoadingPayments(true);
 
     const unsub = layawayService.subscribeLayawayPayments(
-      isAdmin ? { limitCount: 250 } : { branchId: activeBranch, limitCount: 250 },
+      { branchId: activeBranch, limitCount: 250 },
       (list) => {
         setLayawayPayments(list);
         setLoadingPayments(false);
@@ -176,15 +133,14 @@ export function CashRegisterTab({
     );
 
     return () => unsub();
-  }, [profile?.id, activeBranch, isAdmin]);
+  }, [profile?.id, activeBranch]);
 
-  // Subscribe to sale_returns (admin loads across branches for live monitor; seller only activeBranch)
   useEffect(() => {
     if (!profile) return;
     setLoadingReturns(true);
 
     const unsub = salesService.subscribeSaleReturns(
-      isAdmin ? { limitCount: 250 } : { branchId: activeBranch, limitCount: 250 },
+      { branchId: activeBranch, limitCount: 250 },
       (list) => {
         setSaleReturns(list);
         setLoadingReturns(false);
@@ -196,7 +152,7 @@ export function CashRegisterTab({
     );
 
     return () => unsub();
-  }, [profile?.id, activeBranch, isAdmin]);
+  }, [profile?.id, activeBranch]);
 
   // Reset form inputs when switching branch
   useEffect(() => {
@@ -205,7 +161,6 @@ export function CashRegisterTab({
     setObservations('');
     setFeedback(null);
     setInspectedShift(null);
-    setAdminClosingShift(null);
   }, [activeBranch]);
 
   // Turno abierto individual del usuario autenticado en la sucursal activa
@@ -220,12 +175,7 @@ export function CashRegisterTab({
     [shifts, profile?.id, activeBranch]
   );
 
-  // Monitor de todas las cajas abiertas en turno (exclusivo Administrador)
-  const activeOpenShifts = useMemo(
-    () => (isAdmin ? shifts.filter((s) => s.status === 'open') : []),
-    [shifts, isAdmin]
-  );
-
+  // Historial de cortes cerrados en la sucursal activa (solo Administrador)
   const closedShifts = useMemo(
     () =>
       isAdmin
@@ -234,233 +184,24 @@ export function CashRegisterTab({
     [shifts, isAdmin, activeBranch]
   );
 
-  const computeIndividualShiftSummary = (targetShift: CashRegisterShift | null) => {
-    if (!targetShift) {
-      return {
-        directSalesCount: 0,
-        directSalesCash: 0,
-        directSalesCard: 0,
-        directSalesTransfer: 0,
-        directSalesTotal: 0,
-        layawayPaymentsCount: 0,
-        layawayCash: 0,
-        layawayCard: 0,
-        layawayTransfer: 0,
-        layawayTotal: 0,
-        returnsCount: 0,
-        returnsCash: 0,
-        returnsCard: 0,
-        returnsTransfer: 0,
-        returnsTotal: 0,
-        expectedCashTotal: 0,
-        totalCard: 0,
-        totalTransfer: 0,
-        grandTotalIncome: 0,
-      };
-    }
-
-    const openedMs = toMillis(targetShift.openedAt) || Date.now();
-    const ownerUid = targetShift.openedByUid;
-    const shiftBranch = targetShift.branchId;
-
-    const shiftSales = sales.filter((s) => {
-      if (s.branchId !== shiftBranch) return false;
-      if (ownerUid && s.sellerUid !== ownerUid) return false;
-      if (s.status === 'cancelada') return false;
-      const ms = toMillis(s.createdAt);
-      if (!ms) return false;
-      return ms >= openedMs;
-    });
-
-    const shiftLayawayPayments = layawayPayments.filter((p) => {
-      if (p.branchId !== shiftBranch) return false;
-      if (ownerUid && p.sellerUid !== ownerUid) return false;
-      const ms = toMillis(p.createdAt);
-      if (!ms) return false;
-      return ms >= openedMs;
-    });
-
-    const shiftReturns = saleReturns.filter((r) => {
-      if (r.branchId !== shiftBranch) return false;
-      if (ownerUid && r.processedByUid !== ownerUid) return false;
-      const ms = toMillis(r.createdAt);
-      if (!ms) return false;
-      return ms >= openedMs;
-    });
-
-    let directSalesCash = 0;
-    let directSalesCard = 0;
-    let directSalesTransfer = 0;
-
-    for (const s of shiftSales) {
-      const split = getSalePaymentBreakdown(s);
-      directSalesCash += split.cash;
-      directSalesCard += split.card;
-      directSalesTransfer += split.transfer;
-    }
-
-    let layawayCash = 0;
-    let layawayCard = 0;
-    let layawayTransfer = 0;
-
-    for (const p of shiftLayawayPayments) {
-      const amt = Number(p.amount) || 0;
-      if (p.paymentMethod === 'Efectivo') layawayCash += amt;
-      else if (p.paymentMethod === 'Tarjeta') layawayCard += amt;
-      else if (p.paymentMethod === 'Transferencia') layawayTransfer += amt;
-    }
-
-    let returnsCash = 0;
-    let returnsCard = 0;
-    let returnsTransfer = 0;
-
-    for (const r of shiftReturns) {
-      const amt = Number(r.totalRefund) || 0;
-      if (r.refundMethod === 'Efectivo') returnsCash += amt;
-      else if (r.refundMethod === 'Tarjeta') returnsCard += amt;
-      else if (r.refundMethod === 'Transferencia') returnsTransfer += amt;
-    }
-
-    directSalesCash = round2(directSalesCash);
-    directSalesCard = round2(directSalesCard);
-    directSalesTransfer = round2(directSalesTransfer);
-    const directSalesTotal = round2(directSalesCash + directSalesCard + directSalesTransfer);
-
-    layawayCash = round2(layawayCash);
-    layawayCard = round2(layawayCard);
-    layawayTransfer = round2(layawayTransfer);
-    const layawayTotal = round2(layawayCash + layawayCard + layawayTransfer);
-
-    returnsCash = round2(returnsCash);
-    returnsCard = round2(returnsCard);
-    returnsTransfer = round2(returnsTransfer);
-    const returnsTotal = round2(returnsCash + returnsCard + returnsTransfer);
-
-    const expectedCashTotal = round2(
-      (Number(targetShift.openingFund) || 0) + directSalesCash + layawayCash - returnsCash
-    );
-    const totalCard = round2(directSalesCard + layawayCard - returnsCard);
-    const totalTransfer = round2(directSalesTransfer + layawayTransfer - returnsTransfer);
-    const grandTotalIncome = round2(directSalesTotal + layawayTotal - returnsTotal);
-
-    const localSummary = {
-      directSalesCount: shiftSales.length,
-      directSalesCash,
-      directSalesCard,
-      directSalesTransfer,
-      directSalesTotal,
-      layawayPaymentsCount: shiftLayawayPayments.length,
-      layawayCash,
-      layawayCard,
-      layawayTransfer,
-      layawayTotal,
-      returnsCount: shiftReturns.length,
-      returnsCash,
-      returnsCard,
-      returnsTransfer,
-      returnsTotal,
-      expectedCashTotal,
-      totalCard,
-      totalTransfer,
-      grandTotalIncome,
-    };
-
-    const hasServerSummary =
-      typeof targetShift.grandTotalIncome === 'number' &&
-      typeof targetShift.expectedCashTotal === 'number' &&
-      typeof targetShift.directSalesCount === 'number';
-
-    if (hasServerSummary) {
-      const serverOps =
-        (targetShift.directSalesCount || 0) +
-        (targetShift.layawayPaymentsCount || 0) +
-        (targetShift.returnsCount || 0);
-      const localOps =
-        localSummary.directSalesCount +
-        localSummary.layawayPaymentsCount +
-        localSummary.returnsCount;
-      if (serverOps >= localOps) {
-        return {
-          directSalesCount: Number(targetShift.directSalesCount || 0),
-          directSalesCash: Number(targetShift.directSalesCash || 0),
-          directSalesCard: Number(targetShift.directSalesCard || 0),
-          directSalesTransfer: Number(targetShift.directSalesTransfer || 0),
-          directSalesTotal: Number(targetShift.directSalesTotal || 0),
-          layawayPaymentsCount: Number(targetShift.layawayPaymentsCount || 0),
-          layawayCash: Number(targetShift.layawayCash || 0),
-          layawayCard: Number(targetShift.layawayCard || 0),
-          layawayTransfer: Number(targetShift.layawayTransfer || 0),
-          layawayTotal: Number(targetShift.layawayTotal || 0),
-          returnsCount: Number(targetShift.returnsCount || 0),
-          returnsCash: Number(targetShift.returnsCash || 0),
-          returnsCard: Number(targetShift.returnsCard || 0),
-          returnsTransfer: Number(targetShift.returnsTransfer || 0),
-          returnsTotal: Number(targetShift.returnsTotal || 0),
-          expectedCashTotal: Number(targetShift.expectedCashTotal || 0),
-          totalCard: Number(targetShift.totalCard || 0),
-          totalTransfer: Number(targetShift.totalTransfer || 0),
-          grandTotalIncome: Number(targetShift.grandTotalIncome || 0),
-        };
-      }
-    }
-
-    return localSummary;
-  };
-
   const shiftSummary = useMemo(
-    () => computeIndividualShiftSummary(openShift),
+    () =>
+      computeIndividualShiftSummary(openShift, {
+        sales,
+        layawayPayments,
+        saleReturns,
+      }),
     [openShift, sales, layawayPayments, saleReturns]
   );
 
-  const adminClosingSummary = useMemo(
-    () => computeIndividualShiftSummary(adminClosingShift),
-    [adminClosingShift, sales, layawayPayments, saleReturns]
+  const denominationTotals = useMemo(
+    () => computeDenominationTotals(denominationCounts),
+    [denominationCounts]
   );
 
-  const denominationTotals = useMemo(() => {
-    const billsTotal = round2(
-      BILL_DENOMINATIONS.reduce(
-        (sum, d) => sum + (denominationCounts[d.key] || 0) * d.value,
-        0
-      )
-    );
-    const coinsTotal = round2(
-      COIN_DENOMINATIONS.reduce(
-        (sum, d) => sum + (denominationCounts[d.key] || 0) * d.value,
-        0
-      )
-    );
-    const grandTotal = round2(billsTotal + coinsTotal);
-    const totalUnits = MXN_DENOMINATIONS.reduce(
-      (sum, d) => sum + (denominationCounts[d.key] || 0),
-      0
-    );
-    return { billsTotal, coinsTotal, grandTotal, totalUnits };
-  }, [denominationCounts]);
-
-  const updateDenominationCount = (key: string, nextRaw: number) => {
-    const cleanQty = Math.max(0, Math.floor(Number.isFinite(nextRaw) ? nextRaw : 0));
-    setDenominationCounts((prev) => {
-      const next = { ...prev, [key]: cleanQty };
-      const nextTotal = round2(
-        MXN_DENOMINATIONS.reduce((sum, d) => sum + (next[d.key] || 0) * d.value, 0)
-      );
-      setCountedCashInput(nextTotal.toFixed(2));
-      return next;
-    });
-  };
-
-  const handleClearDenominationCounter = () => {
-    setDenominationCounts(createEmptyDenominationCounts());
-    setCountedCashInput('');
-  };
-
   const handleAppendDenominationSummary = () => {
-    const parts = MXN_DENOMINATIONS.filter((d) => (denominationCounts[d.key] || 0) > 0).map(
-      (d) => `${denominationCounts[d.key]}x${d.shortLabel}`
-    );
-    if (parts.length === 0) return;
-    const summaryText = `Arqueo: ${parts.join(', ')} = ${formatCurrency(denominationTotals.grandTotal)}`;
+    const summaryText = formatDenominationBreakdownText(denominationCounts);
+    if (!summaryText) return;
     setObservations((prev) => {
       const trimmed = prev.trim();
       const combined = trimmed ? `${trimmed} | ${summaryText}` : summaryText;
@@ -473,8 +214,8 @@ export function CashRegisterTab({
   const branchName = getBranchName(activeBranch);
   const countedCashTrimmed = countedCashInput.trim();
   const hasCountedCash = countedCashTrimmed !== '' && !Number.isNaN(Number(countedCashTrimmed));
-  const countedCash = hasCountedCash ? Math.max(0, round2(Number(countedCashTrimmed))) : 0;
-  const rawDiff = hasCountedCash ? round2(countedCash - shiftSummary.expectedCashTotal) : 0;
+  const countedCash = hasCountedCash ? Math.max(0, roundCurrency(Number(countedCashTrimmed))) : 0;
+  const rawDiff = hasCountedCash ? roundCurrency(countedCash - shiftSummary.expectedCashTotal) : 0;
   const difference = Math.abs(rawDiff) < 0.01 ? 0 : rawDiff;
 
   const handleCloseShift = async (e: React.FormEvent) => {
@@ -517,6 +258,7 @@ export function CashRegisterTab({
           countedCash,
           difference,
           observations: cleanObs,
+          closureMode: 'self',
         },
         {
           id: profile.id,
@@ -541,89 +283,6 @@ export function CashRegisterTab({
       });
     } finally {
       setClosingSubmitting(false);
-    }
-  };
-
-  const adminCountedTrimmed = adminCountedCashInput.trim();
-  const hasAdminCountedCash =
-    adminCountedTrimmed !== '' && !Number.isNaN(Number(adminCountedTrimmed));
-  const adminCountedCash = hasAdminCountedCash
-    ? Math.max(0, round2(Number(adminCountedTrimmed)))
-    : 0;
-  const adminRawDiff = hasAdminCountedCash
-    ? round2(adminCountedCash - adminClosingSummary.expectedCashTotal)
-    : 0;
-  const adminDifference = Math.abs(adminRawDiff) < 0.01 ? 0 : adminRawDiff;
-
-  const handleOpenAdminCloseModal = (targetShift: CashRegisterShift) => {
-    setAdminClosingShift(targetShift);
-    setAdminCountedCashInput('');
-    setAdminObservations('');
-  };
-
-  const handleConfirmAdminCloseShift = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isAdmin || !adminClosingShift) return;
-    setFeedback(null);
-
-    if (!hasAdminCountedCash || adminCountedCash < 0) {
-      setFeedback({
-        type: 'error',
-        text: 'Ingresa el efectivo físico contado para ejecutar el cierre administrativo.',
-      });
-      return;
-    }
-
-    const cleanObs = truncateStr(
-      adminObservations.trim() ||
-        `Cierre administrativo ejecutado por ${profile.nombreCompleto} sobre turno de ${adminClosingShift.openedByName}.`,
-      FIELD_LIMITS.OBSERVATIONS_MAX
-    );
-
-    const diffLabel =
-      adminDifference === 0
-        ? 'Cuadre exacto ($0.00)'
-        : adminDifference > 0
-          ? `Sobrante de ${formatCurrency(adminDifference)}`
-          : `Faltante de ${formatCurrency(Math.abs(adminDifference))}`;
-
-    setAdminClosingSubmitting(true);
-    try {
-      const completedReport = await salesService.closeCashShift(
-        {
-          shift: adminClosingShift,
-          branchId: adminClosingShift.branchId,
-          branchName: adminClosingShift.branchName || getBranchName(adminClosingShift.branchId),
-          summary: adminClosingSummary,
-          countedCash: adminCountedCash,
-          difference: adminDifference,
-          observations: cleanObs,
-        },
-        {
-          id: profile.id,
-          nombreCompleto: profile.nombreCompleto,
-          usuario: profile.usuario,
-          sucursalAsignada: profile.sucursalAsignada,
-        }
-      );
-
-      const closedFolio = adminClosingShift.folio;
-      const closedOwner = adminClosingShift.openedByName;
-      setAdminClosingShift(null);
-      setAdminCountedCashInput('');
-      setAdminObservations('');
-      setPrintingShift(completedReport);
-      setFeedback({
-        type: 'success',
-        text: `Cierre administrativo ${closedFolio} (turno de ${closedOwner}) guardado (${diffLabel}).`,
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo completar el cierre administrativo.',
-      });
-    } finally {
-      setAdminClosingSubmitting(false);
     }
   };
 
@@ -677,7 +336,6 @@ export function CashRegisterTab({
             ))}
           </div>
         ) : !openShift ? (
-          /* Estado sin turno abierto (enfoque en monitoreo e historial) */
           <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-4">
               <div className="w-11 h-11 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
@@ -688,8 +346,10 @@ export function CashRegisterTab({
                   Sin turno abierto a tu nombre — {branchName}
                 </h2>
                 <p className="text-xs sm:text-sm text-stone-500 dark:text-zinc-400 mt-1 max-w-xl">
-                  Para comenzar a cobrar ventas, devoluciones o apartados en esta sucursal, abre tu propio turno registrando tu fondo inicial desde la pestaña <span className="font-medium text-stone-700 dark:text-zinc-300">Caja / Cobro</span>.
-                  {isAdmin && ' Debajo puedes monitorear todas las cajas abiertas activas y revisar los cortes cerrados.'}
+                  Para comenzar a cobrar ventas, devoluciones o apartados en esta sucursal, abre tu propio turno registrando tu fondo inicial desde la pestaña{' '}
+                  <span className="font-medium text-stone-700 dark:text-zinc-300">Caja / Cobro</span>.
+                  {isAdmin &&
+                    ' Para monitorear o cerrar turnos abiertos de otros cajeros en todas las sucursales, visita Configuración y Logs → Cajas Abiertas.'}
                 </p>
               </div>
             </div>
@@ -723,7 +383,11 @@ export function CashRegisterTab({
                     </span>
                   </div>
                   <p className="text-xs text-stone-500 dark:text-zinc-400 mt-1">
-                    Responsable: <span className="font-medium text-stone-700 dark:text-zinc-300">{openShift.openedByName}</span> (@{openShift.openedByUsuario}) ·{' '}
+                    Responsable:{' '}
+                    <span className="font-medium text-stone-700 dark:text-zinc-300">
+                      {openShift.openedByName}
+                    </span>{' '}
+                    (@{openShift.openedByUsuario}) ·{' '}
                     <span className="font-mono-tabular">
                       {openShift.openedAt ? formatDateTime(openShift.openedAt) : 'Sincronizando...'}
                     </span>
@@ -784,7 +448,9 @@ export function CashRegisterTab({
                 <p className="mt-1 text-[11px] text-stone-500 dark:text-zinc-400 font-mono-tabular">
                   Ventas {formatCurrency(shiftSummary.directSalesTransfer)} + Abonos{' '}
                   {formatCurrency(shiftSummary.layawayTransfer)}
-                  {shiftSummary.returnsTransfer > 0 ? ` - Dev. ${formatCurrency(shiftSummary.returnsTransfer)}` : ''}
+                  {shiftSummary.returnsTransfer > 0
+                    ? ` - Dev. ${formatCurrency(shiftSummary.returnsTransfer)}`
+                    : ''}
                 </p>
               </div>
 
@@ -884,16 +550,24 @@ export function CashRegisterTab({
                           </div>
                         </td>
                         <td className="py-3 px-4 text-right font-mono-tabular text-red-700 dark:text-red-400 whitespace-nowrap">
-                          {shiftSummary.returnsCash > 0 ? `-${formatCurrency(shiftSummary.returnsCash)}` : formatCurrency(0)}
+                          {shiftSummary.returnsCash > 0
+                            ? `-${formatCurrency(shiftSummary.returnsCash)}`
+                            : formatCurrency(0)}
                         </td>
                         <td className="py-3 px-4 text-right font-mono-tabular text-red-700 dark:text-red-400 whitespace-nowrap">
-                          {shiftSummary.returnsCard > 0 ? `-${formatCurrency(shiftSummary.returnsCard)}` : formatCurrency(0)}
+                          {shiftSummary.returnsCard > 0
+                            ? `-${formatCurrency(shiftSummary.returnsCard)}`
+                            : formatCurrency(0)}
                         </td>
                         <td className="py-3 px-4 text-right font-mono-tabular text-red-700 dark:text-red-400 whitespace-nowrap">
-                          {shiftSummary.returnsTransfer > 0 ? `-${formatCurrency(shiftSummary.returnsTransfer)}` : formatCurrency(0)}
+                          {shiftSummary.returnsTransfer > 0
+                            ? `-${formatCurrency(shiftSummary.returnsTransfer)}`
+                            : formatCurrency(0)}
                         </td>
                         <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-red-700 dark:text-red-400 whitespace-nowrap">
-                          {shiftSummary.returnsTotal > 0 ? `-${formatCurrency(shiftSummary.returnsTotal)}` : formatCurrency(0)}
+                          {shiftSummary.returnsTotal > 0
+                            ? `-${formatCurrency(shiftSummary.returnsTotal)}`
+                            : formatCurrency(0)}
                         </td>
                       </tr>
 
@@ -930,7 +604,7 @@ export function CashRegisterTab({
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono-tabular text-stone-900 dark:text-zinc-100 whitespace-nowrap">
                           {formatCurrency(
-                            round2(openShift.openingFund + shiftSummary.grandTotalIncome)
+                            roundCurrency(openShift.openingFund + shiftSummary.grandTotalIncome)
                           )}
                         </td>
                       </tr>
@@ -960,189 +634,15 @@ export function CashRegisterTab({
                   </span>
                 </div>
 
-                {/* Collapsible MXN Bills & Coins Counter */}
-                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => setShowDenominationCounter((prev) => !prev)}
-                    aria-expanded={showDenominationCounter}
-                    className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-stone-100/80 dark:hover:bg-zinc-900/60 transition-colors cursor-pointer"
-                  >
-                    <span className="inline-flex items-center gap-2 text-xs font-semibold text-stone-800 dark:text-zinc-200">
-                      <Coins className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
-                      <span>Usar contador de billetes y monedas</span>
-                    </span>
-                    <span className="inline-flex items-center gap-2">
-                      <span className="font-mono-tabular text-xs font-semibold text-stone-700 dark:text-zinc-300">
-                        {formatCurrency(denominationTotals.grandTotal)}
-                      </span>
-                      {showDenominationCounter ? (
-                        <ChevronUp className="w-4 h-4 text-stone-400" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4 text-stone-400" />
-                      )}
-                    </span>
-                  </button>
-
-                  {showDenominationCounter && (
-                    <div className="px-3.5 pb-3.5 pt-2 border-t border-stone-200 dark:border-zinc-800 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] text-stone-500 dark:text-zinc-400">
-                          Arqueo rápido MXN (actualiza el efectivo contado)
-                        </span>
-                        <button
-                          type="button"
-                          onClick={handleClearDenominationCounter}
-                          disabled={denominationTotals.totalUnits === 0 && !countedCashInput}
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900 dark:text-zinc-400 dark:hover:text-zinc-100 disabled:opacity-40 cursor-pointer"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>Limpiar conteo</span>
-                        </button>
-                      </div>
-
-                      {/* Billetes */}
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-stone-600 dark:text-zinc-400">
-                          <span className="inline-flex items-center gap-1.5">
-                            <Banknote className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-                            <span>Billetes</span>
-                          </span>
-                          <span className="font-mono-tabular text-stone-700 dark:text-zinc-300">
-                            {formatCurrency(denominationTotals.billsTotal)}
-                          </span>
-                        </div>
-                        <div className="divide-y divide-stone-200/70 dark:divide-zinc-800/80 rounded-lg border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
-                          {BILL_DENOMINATIONS.map((denom) => {
-                            const qty = denominationCounts[denom.key] || 0;
-                            const rowSubtotal = round2(qty * denom.value);
-                            return (
-                              <div
-                                key={denom.key}
-                                className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs"
-                              >
-                                <span className="font-medium text-stone-800 dark:text-zinc-200 min-w-[96px]">
-                                  {denom.label}
-                                </span>
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => updateDenominationCount(denom.key, qty - 1)}
-                                    disabled={qty <= 0}
-                                    aria-label={`Restar ${denom.label}`}
-                                    className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-600 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
-                                  >
-                                    <Minus className="w-3 h-3" />
-                                  </button>
-                                  <input
-                                    type="text"
-                                    inputMode="numeric"
-                                    pattern="[0-9]*"
-                                    aria-label={`Cantidad de ${denom.label}`}
-                                    value={String(qty)}
-                                    onFocus={(e) => e.currentTarget.select()}
-                                    onChange={(e) => {
-                                      const digits = e.target.value.replace(/\D+/g, '');
-                                      updateDenominationCount(denom.key, digits ? Number(digits) : 0);
-                                    }}
-                                    className="w-12 rounded border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 px-1.5 py-0.5 text-center font-mono-tabular text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-amber-600/50 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => updateDenominationCount(denom.key, qty + 1)}
-                                    aria-label={`Sumar ${denom.label}`}
-                                    className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-600 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
-                                  >
-                                    <Plus className="w-3 h-3" />
-                                  </button>
-                                </div>
-                                <span
-                                  className={`font-mono-tabular text-right min-w-[78px] ${
-                                    rowSubtotal > 0
-                                      ? 'font-semibold text-stone-900 dark:text-zinc-100'
-                                      : 'text-stone-400 dark:text-zinc-500'
-                                  }`}
-                                >
-                                  {formatCurrency(rowSubtotal)}
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {/* Monedas */}
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-stone-600 dark:text-zinc-400">
-                          <span className="inline-flex items-center gap-1.5">
-                            <Coins className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
-                            <span>Monedas</span>
-                          </span>
-                          <span className="font-mono-tabular text-stone-700 dark:text-zinc-300">
-                            {formatCurrency(denominationTotals.coinsTotal)}
-                          </span>
-                        </div>
-                        <div className="divide-y divide-stone-200/70 dark:divide-zinc-800/80 rounded-lg border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
-                          {COIN_DENOMINATIONS.map((denom) => {
-                            const qty = denominationCounts[denom.key] || 0;
-                            const rowSubtotal = round2(qty * denom.value);
-                            return (
-                              <div
-                                key={denom.key}
-                                className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs"
-                              >
-                                <span className="font-medium text-stone-800 dark:text-zinc-200 min-w-[96px]">
-                                  {denom.label}
-                                </span>
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => updateDenominationCount(denom.key, qty - 1)}
-                                    disabled={qty <= 0}
-                                    aria-label={`Restar ${denom.label}`}
-                                    className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-600 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
-                                  >
-                                    <Minus className="w-3 h-3" />
-                                  </button>
-                                  <input
-                                    type="text"
-                                    inputMode="numeric"
-                                    pattern="[0-9]*"
-                                    aria-label={`Cantidad de ${denom.label}`}
-                                    value={String(qty)}
-                                    onFocus={(e) => e.currentTarget.select()}
-                                    onChange={(e) => {
-                                      const digits = e.target.value.replace(/\D+/g, '');
-                                      updateDenominationCount(denom.key, digits ? Number(digits) : 0);
-                                    }}
-                                    className="w-12 rounded border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-950 px-1.5 py-0.5 text-center font-mono-tabular text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-amber-600/50 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => updateDenominationCount(denom.key, qty + 1)}
-                                    aria-label={`Sumar ${denom.label}`}
-                                    className="w-6 h-6 rounded border border-stone-200 dark:border-zinc-700 flex items-center justify-center text-stone-600 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"
-                                  >
-                                    <Plus className="w-3 h-3" />
-                                  </button>
-                                </div>
-                                <span
-                                  className={`font-mono-tabular text-right min-w-[78px] ${
-                                    rowSubtotal > 0
-                                      ? 'font-semibold text-stone-900 dark:text-zinc-100'
-                                      : 'text-stone-400 dark:text-zinc-500'
-                                  }`}
-                                >
-                                  {formatCurrency(rowSubtotal)}
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                <MxnDenominationCounter
+                  counts={denominationCounts}
+                  hasCountedInput={Boolean(countedCashInput)}
+                  onChange={(nextCounts, nextTotal) => {
+                    setDenominationCounts(nextCounts);
+                    setCountedCashInput(nextTotal.toFixed(2));
+                  }}
+                  onClear={() => setCountedCashInput('')}
+                />
 
                 <div>
                   <label
@@ -1224,115 +724,6 @@ export function CashRegisterTab({
           </div>
         )}
 
-        {/* Admin Monitor: Cajas Abiertas en Turno (todos los usuarios y sucursales) */}
-        {isAdmin && (
-          <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
-            <div className="px-5 py-4 border-b border-stone-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <Users className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                <div>
-                  <h3 className="text-sm font-semibold text-stone-900 dark:text-zinc-100">
-                    Cajas Abiertas en Turno (Todas las Sucursales)
-                  </h3>
-                  <p className="text-xs text-stone-500 dark:text-zinc-400">
-                    Seguimiento en tiempo real de todos los cajeros con turno activo y opción de cierre administrativo.
-                  </p>
-                </div>
-              </div>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-xs font-mono-tabular font-semibold text-emerald-800 dark:text-emerald-300">
-                {activeOpenShifts.length} caja(s) activa(s)
-              </span>
-            </div>
-
-            {activeOpenShifts.length === 0 ? (
-              <div className="px-6 py-10 text-center text-sm text-stone-500 dark:text-zinc-400">
-                No hay ninguna caja abierta en turno en este momento.
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-sm">
-                  <thead>
-                    <tr className="border-b border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 text-xs font-medium text-stone-500 dark:text-zinc-400">
-                      <th className="py-3 px-4 whitespace-nowrap">Usuario responsable</th>
-                      <th className="py-3 px-4 whitespace-nowrap">Sucursal</th>
-                      <th className="py-3 px-4 whitespace-nowrap">Hora de apertura</th>
-                      <th className="py-3 px-4 text-right whitespace-nowrap">Fondo inicial</th>
-                      <th className="py-3 px-4 text-right whitespace-nowrap">Total acumulado al momento</th>
-                      <th className="py-3 px-4 text-right whitespace-nowrap">Acción</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80">
-                    {activeOpenShifts.map((shift) => {
-                      const liveSum = computeIndividualShiftSummary(shift);
-                      const isOwnShift = shift.openedByUid === profile.id;
-                      const opsCount =
-                        liveSum.directSalesCount +
-                        liveSum.layawayPaymentsCount +
-                        liveSum.returnsCount;
-
-                      return (
-                        <tr
-                          key={shift.id}
-                          className="hover:bg-stone-50/80 dark:hover:bg-zinc-800/40 transition-colors"
-                        >
-                          <td className="py-3 px-4">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-medium text-stone-900 dark:text-zinc-100">
-                                {shift.openedByName}
-                              </span>
-                              {isOwnShift && (
-                                <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-[10px] font-semibold text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
-                                  Tu turno
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] font-mono-tabular text-stone-500 dark:text-zinc-400">
-                              @{shift.openedByUsuario || 'usuario'} · {shift.folio}
-                            </div>
-                          </td>
-                          <td className="py-3 px-4 text-stone-700 dark:text-zinc-300 whitespace-nowrap">
-                            {shift.branchName || getBranchName(shift.branchId)}
-                          </td>
-                          <td className="py-3 px-4 font-mono-tabular text-xs text-stone-600 dark:text-zinc-400 whitespace-nowrap">
-                            {shift.openedAt ? formatDateTime(shift.openedAt) : 'Sincronizando...'}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono-tabular text-stone-800 dark:text-zinc-200 whitespace-nowrap">
-                            {formatCurrency(shift.openingFund)}
-                          </td>
-                          <td className="py-3 px-4 text-right whitespace-nowrap">
-                            <div className="font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100">
-                              {formatCurrency(liveSum.grandTotalIncome)}
-                            </div>
-                            <div className="text-[11px] font-mono-tabular text-stone-500 dark:text-zinc-400">
-                              Efec. caja: {formatCurrency(liveSum.expectedCashTotal)} · {opsCount} op(s)
-                            </div>
-                          </td>
-                          <td className="py-3 px-4 text-right whitespace-nowrap">
-                            {isOwnShift && shift.branchId === activeBranch ? (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                                Activa arriba
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleOpenAdminCloseModal(shift)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 text-xs font-medium text-amber-900 dark:text-amber-300 transition-colors cursor-pointer"
-                              >
-                                <ShieldCheck className="w-3.5 h-3.5" />
-                                <span>Cierre Administrativo</span>
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
-
         {/* Historical Closures Table (Admin Only) */}
         {isAdmin && (
           <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
@@ -1370,6 +761,8 @@ export function CashRegisterTab({
                   <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80">
                     {closedShifts.map((shift) => {
                       const diffVal = Number(shift.difference) || 0;
+                      const closedByOther =
+                        Boolean(shift.closedByUid) && shift.closedByUid !== shift.openedByUid;
                       return (
                         <tr
                           key={shift.id}
@@ -1382,7 +775,12 @@ export function CashRegisterTab({
                             {formatDateTime(shift.closedAt || shift.openedAt)}
                           </td>
                           <td className="py-3 px-4 text-stone-700 dark:text-zinc-300">
-                            <div>{shift.closedByName || shift.openedByName}</div>
+                            <div>{shift.openedByName}</div>
+                            {closedByOther && (
+                              <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                                Cerró: {shift.closedByName}
+                              </div>
+                            )}
                             <div className="text-[11px] text-stone-500 dark:text-zinc-400">
                               {shift.directSalesCount || 0} venta(s) ·{' '}
                               {shift.layawayPaymentsCount || 0} abono(s)
@@ -1602,8 +1000,12 @@ export function CashRegisterTab({
                       <td className="py-2.5 px-3.5 text-right font-mono-tabular">
                         {formatCurrency(inspectedShift.openingFund || 0)}
                       </td>
-                      <td className="py-2.5 px-3.5 text-right text-stone-400 dark:text-zinc-600">—</td>
-                      <td className="py-2.5 px-3.5 text-right text-stone-400 dark:text-zinc-600">—</td>
+                      <td className="py-2.5 px-3.5 text-right text-stone-400 dark:text-zinc-600">
+                        —
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right text-stone-400 dark:text-zinc-600">
+                        —
+                      </td>
                       <td className="py-2.5 px-3.5 text-right font-mono-tabular">
                         {formatCurrency(inspectedShift.openingFund || 0)}
                       </td>
@@ -1659,156 +1061,6 @@ export function CashRegisterTab({
                 <span>Imprimir Comprobante</span>
               </button>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Administrative Closure Modal (Admin Only) */}
-      {isAdmin && adminClosingShift && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 no-print"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Cierre administrativo ${adminClosingShift.folio}`}
-        >
-          <div className="w-full max-w-xl rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-2xl max-h-[90vh] flex flex-col overflow-hidden">
-            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-stone-200 dark:border-zinc-800">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-base font-semibold text-stone-900 dark:text-zinc-100">
-                    Cierre Administrativo ·{' '}
-                    <span className="font-mono-tabular">{adminClosingShift.folio}</span>
-                  </h3>
-                  <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900/60 text-amber-800 dark:text-amber-300">
-                    {adminClosingShift.branchName || getBranchName(adminClosingShift.branchId)}
-                  </span>
-                </div>
-                <p className="text-xs text-stone-500 dark:text-zinc-400 mt-1">
-                  Cajero: <strong className="text-stone-800 dark:text-zinc-200">{adminClosingShift.openedByName}</strong> (@{adminClosingShift.openedByUsuario}) · Apertura:{' '}
-                  {adminClosingShift.openedAt ? formatDateTime(adminClosingShift.openedAt) : '—'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAdminClosingShift(null)}
-                className="p-1.5 rounded-lg text-stone-500 hover:text-stone-900 hover:bg-stone-100 dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                aria-label="Cancelar cierre administrativo"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleConfirmAdminCloseShift} className="p-6 space-y-4 overflow-y-auto">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
-                  <span className="block text-[11px] text-stone-500 dark:text-zinc-400">Fondo inicial</span>
-                  <span className="mt-1 block font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100">
-                    {formatCurrency(adminClosingShift.openingFund)}
-                  </span>
-                </div>
-                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
-                  <span className="block text-[11px] text-stone-500 dark:text-zinc-400">Esperado efec.</span>
-                  <span className="mt-1 block font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100">
-                    {formatCurrency(adminClosingSummary.expectedCashTotal)}
-                  </span>
-                </div>
-                <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/70 dark:bg-zinc-950/60 p-3">
-                  <span className="block text-[11px] text-stone-500 dark:text-zinc-400">Tarjeta / Transf.</span>
-                  <span className="mt-1 block font-mono-tabular font-semibold text-stone-900 dark:text-zinc-100">
-                    {formatCurrency(round2(adminClosingSummary.totalCard + adminClosingSummary.totalTransfer))}
-                  </span>
-                </div>
-                <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 p-3">
-                  <span className="block text-[11px] text-amber-800 dark:text-amber-300">Ingresos del turno</span>
-                  <span className="mt-1 block font-mono-tabular font-bold text-stone-900 dark:text-zinc-100">
-                    {formatCurrency(adminClosingSummary.grandTotalIncome)}
-                  </span>
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50/50 dark:bg-zinc-950/40 px-3.5 py-2.5 text-xs text-stone-600 dark:text-zinc-400 flex flex-wrap gap-x-4 gap-y-1 font-mono-tabular">
-                <span>Ventas: {adminClosingSummary.directSalesCount} ({formatCurrency(adminClosingSummary.directSalesTotal)})</span>
-                <span>Abonos: {adminClosingSummary.layawayPaymentsCount} ({formatCurrency(adminClosingSummary.layawayTotal)})</span>
-                <span>Dev.: {adminClosingSummary.returnsCount} ({formatCurrency(adminClosingSummary.returnsTotal)})</span>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="admin-counted-cash-input"
-                  className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
-                >
-                  Efectivo físico contado (MXN) *
-                </label>
-                <input
-                  id="admin-counted-cash-input"
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  required
-                  value={adminCountedCashInput}
-                  onChange={(e) => setAdminCountedCashInput(e.target.value)}
-                  placeholder="0.00"
-                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3.5 py-2.5 text-base font-mono-tabular text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
-                />
-              </div>
-
-              {hasAdminCountedCash && (
-                <div
-                  className={`rounded-lg border px-3.5 py-3 text-xs flex items-center justify-between ${
-                    adminDifference === 0
-                      ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30'
-                      : adminDifference > 0
-                        ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30'
-                        : 'border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30'
-                  }`}
-                >
-                  <span className="text-stone-700 dark:text-zinc-300 font-medium">
-                    Resultado del arqueo
-                  </span>
-                  <span className="font-mono-tabular">{renderDiffStatus(adminDifference)}</span>
-                </div>
-              )}
-
-              <div>
-                <label
-                  htmlFor="admin-closure-observations"
-                  className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1.5"
-                >
-                  Observaciones de cierre administrativo (opcional)
-                </label>
-                <textarea
-                  id="admin-closure-observations"
-                  rows={2}
-                  maxLength={FIELD_LIMITS.OBSERVATIONS_MAX}
-                  value={adminObservations}
-                  onChange={(e) => setAdminObservations(e.target.value)}
-                  placeholder="Ej. Cierre administrativo ejecutado por turno pendiente de cierre del cajero..."
-                  className="w-full rounded-lg border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-600/40"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setAdminClosingShift(null)}
-                  className="px-4 py-2 rounded-lg border border-stone-300 dark:border-zinc-700 text-xs sm:text-sm font-medium text-stone-700 dark:text-zinc-200 hover:bg-stone-50 dark:hover:bg-zinc-800 cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={adminClosingSubmitting || !hasAdminCountedCash}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-xs sm:text-sm font-medium disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>
-                    {adminClosingSubmitting
-                      ? 'Cerrando turno...'
-                      : 'Confirmar Cierre Administrativo'}
-                  </span>
-                </button>
-              </div>
-            </form>
           </div>
         </div>
       )}

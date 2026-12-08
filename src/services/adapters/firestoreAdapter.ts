@@ -1957,13 +1957,29 @@ const salesService: ISalesService = {
   },
 
   async closeCashShift(input, actor) {
-    const { shift, branchId, branchName, summary, countedCash, difference, observations } = input;
+    const {
+      shift,
+      branchId,
+      branchName,
+      summary,
+      countedCash,
+      difference,
+      observations,
+      closureMode = 'self',
+    } = input;
     const diffLabel =
       difference === 0
         ? 'Cuadre exacto ($0.00)'
         : difference > 0
           ? `Sobrante de ${formatCurrency(difference)}`
           : `Faltante de ${formatCurrency(Math.abs(difference))}`;
+    const isOtherUser = Boolean(shift.openedByUid && shift.openedByUid !== actor.id);
+    const modeNote =
+      closureMode === 'handover'
+        ? ` (cierre por relevo de turno realizado por ${actor.nombreCompleto} sobre turno de ${shift.openedByName})`
+        : closureMode === 'admin' || isOtherUser
+          ? ` (cierre administrativo ejecutado por ${actor.nombreCompleto} sobre turno de ${shift.openedByName})`
+          : '';
 
     try {
       const batch = writeBatch(db);
@@ -2012,7 +2028,7 @@ const salesService: ISalesService = {
           branchId,
           branchName,
           actionType: 'CIERRE_CAJA',
-          description: `Cierre de caja ${shift.folio} en ${branchName}. Esperado efectivo: ${formatCurrency(summary.expectedCashTotal)}, Contado: ${formatCurrency(countedCash)}, Resultado: ${diffLabel}. Ingresos del turno: ${formatCurrency(summary.grandTotalIncome)}.`,
+          description: `Cierre de caja ${shift.folio} en ${branchName}${modeNote}. Esperado efectivo: ${formatCurrency(summary.expectedCashTotal)}, Contado: ${formatCurrency(countedCash)}, Resultado: ${diffLabel}. Ingresos del turno: ${formatCurrency(summary.grandTotalIncome)}.`,
         })
       );
 

@@ -337,6 +337,7 @@ export interface CloseCashShiftInput {
   countedCash: number;
   difference: number;
   observations: string;
+  closureMode?: 'self' | 'handover' | 'admin';
 }
 
 export interface ISalesService {
